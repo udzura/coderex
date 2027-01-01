@@ -2,7 +2,13 @@
 
 require "json"
 
-USAGE = "usage: coderex notify TASK [--cwd DIR] -- COMMAND [ARG ...]"
+USAGE = <<~HELP
+  usage: coderex notify TASK [--cwd DIR] -- COMMAND [ARG ...]
+         coderex ls [--json]
+         coderex send TASK|BLOCK TEXT|-
+         coderex report TEXT|-
+         coderex resume TASK|BLOCK
+HELP
 UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
 
 def rex_path
@@ -10,13 +16,30 @@ def rex_path
   dir.empty? ? "rex" : File.join(dir, "rex")
 end
 
-def rex_json(args)
+def rex_output(args)
   output = IO.popen([rex_path, *args]) { |pipe| pipe.read }
   raise "rex #{args[0]} failed" unless $?.success?
-  JSON.parse(output)
+  output
 end
 
-def launch(task, thread, cwd, command)
+def rex_json(args)
+  JSON.parse(rex_output(args))
+end
+
+require_relative "tasks"
+
+def tool_path
+  return File.expand_path($0) if $0.include?("/")
+
+  ENV.fetch("PATH", "").split(":").each do |dir|
+    file = File.expand_path($0, dir)
+    return file if File.file?(file) && File.executable?(file)
+  end
+  abort "cannot find #{$0} in PATH"
+end
+
+def launch(tasks, task, thread, cwd, command)
+  tasks.prepare
   # Bind the child to the calling session even if the user changes focus.
   session = rex_json(["session", "inspect", "--json"]).fetch("session_id")
   args = ["run", "-s", session, "--focus=false", "--keep-open", "--json",
@@ -24,13 +47,19 @@ def launch(task, thread, cwd, command)
   %w[CODEX_HOME CODEX_SQLITE_HOME].each do |key|
     args.push("--env", key) unless ENV[key].to_s.empty?
   end
-  args.push("--", File.expand_path($0), "_child", session, thread, task, "--")
+  args.push("--env", "CODEREX_STATE_DIR=#{tasks.dir}")
+  args.push("--", tool_path, "_child", session, thread, task, "--")
   created = rex_json(args + command)
-  puts created.fetch("block_ids").first
+  block = created.fetch("block_ids").first
+  tasks.register(block, session, thread, task, File.expand_path(cwd), command)
+  puts block
 end
 
 class Reporter
-  def initialize(thread, task, block)
+  def initialize(tasks, thread, task, block, program)
+    @tasks = tasks
+    @program = program
+    @state = ""
     @thread = thread
     @task = task
     @block = block
@@ -54,10 +83,30 @@ class Reporter
     warn "coderex notify: queue failed for #{@thread}: #{msg}"
   end
 
+  def remember_thread
+    return unless @program == "codex"
+    id = resume_id(@block)
+    return if !id || id == @thread
+    job = @tasks.lookup(@block)
+    @tasks.update(@block, { "child_thread" => id }) unless job["child_thread"]
+  rescue StandardError
+    # Some Rex versions do not expose resume records for wrapped programs.
+  end
+
   def record(status)
     return unless status["id"].to_s.empty?
 
     state = status["state"]
+    return unless %w[working idle done error blocked].include?(state)
+    kind = status["kind"]
+    kind = nil unless state == "blocked" && %w[question permission auth].include?(kind)
+    progress = status["progress"]
+    progress = nil unless progress.is_a?(Integer) && progress.between?(0, 100) && %w[working blocked].include?(state)
+    key = state + kind.to_s + progress.to_s
+    if key != @state
+      @tasks.update(@block, { "state" => state, "kind" => kind, "progress" => progress })
+      @state = key
+    end
     case state
     when "working"
       @last = ""
@@ -66,18 +115,19 @@ class Reporter
     when "done", "error"
       notify(state, "")
     when "blocked"
-      kind = status["kind"]
-      detail = %w[question permission auth].include?(kind) ? " kind=#{kind}" : ""
+      detail = kind ? " kind=#{kind}" : ""
       notify("blocked", detail)
     end
   end
 
   def event(line)
-    return unless line.include?(@block) && line.include?("program_status_changed")
+    return unless line.include?(@block) && line.include?("program_")
     event = JSON.parse(line).dig("payload", "event")
     return unless event && event["type"] == "block_event"
     block = event["payload"]
-    return unless block["block_id"] == @block && block["name"] == "program_status_changed"
+    return unless block["block_id"] == @block
+    return remember_thread if block["name"] == "program_resume_changed"
+    return unless block["name"] == "program_status_changed"
     data = block["payload"]
     record(data["record"]) if data["id"].to_s.empty?
   rescue JSON::ParserError
@@ -85,6 +135,7 @@ class Reporter
   end
 
   def snapshot
+    remember_thread
     result = rex_json(["block", "call", "-b", @block, "program_status"])
     result.fetch("records", []).each { |r| record(r) }
   rescue StandardError
@@ -94,8 +145,11 @@ class Reporter
   def finish(code)
     # Interactive agents report a turn before quitting. One-shot commands may
     # never report OSC 7501, so use their exit status as a fallback.
+    failed = code != 0 || @state == "error" || @last == "error"
+    state = failed ? "error" : "done"
+    @tasks.update(@block, { "state" => state, "exit_code" => code, "kind" => nil, "progress" => nil })
     return if @last == "error" || (@last == "done" && code == 0)
-    notify(code == 0 ? "done" : "error", " exit=#{code}")
+    notify(state, " exit=#{code}")
   end
 end
 
@@ -154,32 +208,57 @@ ensure
   end
 end
 
-mode = ARGV.shift
-if mode == "--help" || mode == "-h" || (mode == "notify" && %w[--help -h].include?(ARGV.first))
-  puts USAGE
-  exit 0
-end
-abort USAGE unless mode == "notify" || mode == "_child"
-block = ENV["REX_BLOCK"].to_s
-abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
-session = mode == "_child" ? ARGV.shift.to_s : ""
-thread = mode == "_child" ? ARGV.shift.to_s : ENV["CODEX_THREAD_ID"].to_s
-abort "CODEX_THREAD_ID must be the parent Codex thread UUID" unless UUID.match?(thread)
-task = ARGV.shift.to_s
-abort "TASK must be a short identifier (letters, digits, _ . -)" unless /\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z/.match?(task)
-cwd = Dir.pwd
-if mode == "notify" && ARGV.first == "--cwd"
-  ARGV.shift
-  cwd = ARGV.shift.to_s
-  abort "invalid working directory" unless Dir.exist?(cwd)
-end
-abort USAGE unless ARGV.shift == "--" && !ARGV.empty?
+def main(args)
+  mode = args.shift
+  if %w[--help -h].include?(mode) || %w[--help -h].include?(args.first)
+    puts USAGE
+    return
+  end
+  abort USAGE unless %w[notify ls send report resume _child].include?(mode)
+  tasks = Tasks.new
+  block = ENV["REX_BLOCK"].to_s
+  abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
+  return report(tasks, block, message_arg(args)) if mode == "report"
 
-if mode == "notify"
-  launch(task, thread, cwd, ARGV)
-else
-  reporter = Reporter.new(thread, task, block)
-  code = supervise(session, reporter, ARGV)
-  reporter.finish(code)
-  exit code
+  session = mode == "_child" ? args.shift.to_s : ""
+  thread = mode == "_child" ? args.shift.to_s : ENV["CODEX_THREAD_ID"].to_s
+  abort "CODEX_THREAD_ID must be the parent Codex thread UUID" unless UUID.match?(thread)
+  if mode == "ls"
+    abort USAGE unless args.empty? || args == ["--json"]
+    return print_tasks(tasks.list(thread), !args.empty?)
+  end
+
+  task = args.shift.to_s
+  if mode == "send"
+    return send_task(tasks, tasks.target(thread, task), message_arg(args))
+  elsif mode == "resume"
+    abort USAGE unless args.empty? && !task.empty?
+    return resume_task(tasks, thread, tasks.target(thread, task))
+  end
+
+  abort "invalid task name" unless /\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z/.match?(task)
+  cwd = Dir.pwd
+  if mode == "notify" && args.first == "--cwd"
+    args.shift
+    cwd = args.shift.to_s
+    abort "invalid working directory" unless Dir.exist?(cwd)
+  end
+  abort USAGE unless args.shift == "--" && !args.empty?
+  if mode == "notify"
+    launch(tasks, task, thread, cwd, args)
+  else
+    tasks.prepare
+    tasks.register(block, session, thread, task, cwd, args)
+    tasks.update(block, { "state" => "running", "supervisor_pid" => Process.pid })
+    reporter = Reporter.new(tasks, thread, task, block, File.basename(args.first))
+    code = supervise(session, reporter, args)
+    reporter.finish(code)
+    exit code
+  end
+end
+
+begin
+  main(ARGV)
+rescue StandardError => e
+  abort "coderex: #{e.message}"
 end
