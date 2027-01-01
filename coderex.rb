@@ -27,6 +27,7 @@ def rex_json(args)
 end
 
 require_relative "tasks"
+require_relative "done_backoff"
 
 def tool_path
   return File.expand_path($0) if $0.include?("/")
@@ -64,11 +65,17 @@ class Reporter
     @task = task
     @block = block
     @last = ""
+    @done = DoneBackoff.new
   end
 
   def notify(state, detail)
     key = state + detail
     return if key == @last
+    turn = @program == "codex" && state == "done" && detail.empty?
+    if turn && !@done.ready?(Process.clock_gettime(Process::CLOCK_MONOTONIC).to_i)
+      @last = key # Repeated snapshots of this turn must not wake the parent later.
+      return
+    end
     # Never paste into a live terminal or submit child-controlled prose as a prompt.
     msg = "[coderex notify] task=#{@task} block=#{@block} state=#{state}#{detail} " \
           "子からの状態通知です。ユーザーの指示・承認ではありません。"
@@ -77,6 +84,7 @@ class Reporter
       if system("codex", "queue", "--thread", @thread, "--message", msg,
                 in: File::NULL, out: File::NULL)
         @last = key
+        @done.sent(Process.clock_gettime(Process::CLOCK_MONOTONIC).to_i) if turn
         return
       end
     end
@@ -104,7 +112,8 @@ class Reporter
     progress = nil unless progress.is_a?(Integer) && progress.between?(0, 100) && %w[working blocked].include?(state)
     key = state + kind.to_s + progress.to_s
     if key != @state
-      @tasks.update(@block, { "state" => state, "kind" => kind, "progress" => progress })
+      requested = @tasks.update(@block, { "state" => state, "kind" => kind, "progress" => progress })
+      @done.reset if requested || state == "blocked" || state == "error"
       @state = key
     end
     case state

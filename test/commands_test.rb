@@ -227,6 +227,8 @@ class CommandsTest < Minitest::Test
     seed("resume", CHILD)
     stub("codex", "exit 1\n")
     cli("send", BLOCK, "question", ok: false)
+    record = File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")
+    refute JSON.parse(File.read(record)).key?("pending_sends")
     @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
     cli("report", "answer", ok: false)
   end

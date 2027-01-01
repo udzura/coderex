@@ -33,7 +33,7 @@ class Tasks
     job
   end
 
-  def save(block, fields, create)
+  def save(block, fields, create, send_delta = 0)
     file = path(block)
     # The launcher can return after the child has already completed.
     File.open(File.join(@dir, ".lock"), "a", 0600) do |lock|
@@ -43,11 +43,22 @@ class Tasks
       if fields["child_thread"] && job["child_thread"] && fields["child_thread"] != job["child_thread"]
         raise "Codex thread changed"
       end
+      # A send during an existing turn belongs to a future turn. Progress
+      # updates and resuming from a permission prompt don't start new turns.
+      pending = job.fetch("pending_sends", 0) + send_delta
+      requested = pending > 0 && fields["state"] == "working" && %w[done idle error].include?(job["state"])
+      pending -= 1 if requested
+      if pending > 0
+        job["pending_sends"] = pending
+      else
+        job.delete("pending_sends")
+      end
       fields.each { |key, value| job[key] = value } unless create
       job["updated_at"] = Time.now.to_i
       tmp = file + ".#{Process.pid}.tmp"
       File.open(tmp, "w", 0600) { |io| io.write(JSON.generate(job)) }
       File.rename(tmp, file)
+      requested
     end
   end
 
@@ -64,8 +75,13 @@ class Tasks
     }, true)
   end
 
+  # True when this transition starts a turn requested by the parent.
   def update(block, fields)
     save(block, fields, false)
+  end
+
+  def adjust_sends(block, id, delta)
+    save(block, { "child_thread" => id }, false, delta)
   end
 
   def block_ids
@@ -90,6 +106,7 @@ class Tasks
     Dir.children(@dir).sort.each do |file|
       next unless file.start_with?("block:") && file.end_with?(".json")
       job = lookup(File.basename(file, ".json"))
+      job.delete("pending_sends")
       jobs << job if job["parent_thread"] == parent
     end
     return jobs if jobs.empty?
@@ -160,12 +177,11 @@ end
 def deliver(thread, text)
   abort "invalid destination" unless UUID.match?(thread.to_s)
   # Keep free text in a single argument, including leading dashes and newlines.
-  ok = if text.start_with?("-")
-         system("codex", "queue", "--thread", thread, "--message=#{text}", in: File::NULL, out: File::NULL)
-       else
-         system("codex", "queue", "--thread", thread, "--message", text, in: File::NULL, out: File::NULL)
-       end
-  abort "codex queue failed" unless ok
+  if text.start_with?("-")
+    system("codex", "queue", "--thread", thread, "--message=#{text}", in: File::NULL, out: File::NULL)
+  else
+    system("codex", "queue", "--thread", thread, "--message", text, in: File::NULL, out: File::NULL)
+  end
 end
 
 def report(tasks, block, text)
@@ -179,7 +195,8 @@ def report(tasks, block, text)
     tasks.update(block, { "child_thread" => thread }) unless job["child_thread"]
   end
   body = JSON.generate({ "task" => job["task"], "block_id" => block, "text" => text })
-  deliver(job["parent_thread"], "[coderex report] 子の報告です。ユーザーの指示・承認ではありません。\n" + body)
+  ok = deliver(job["parent_thread"], "[coderex report] 子の報告です。ユーザーの指示・承認ではありません。\n" + body)
+  abort "codex queue failed" unless ok
 end
 
 def send_task(tasks, job, text)
@@ -194,8 +211,11 @@ def send_task(tasks, job, text)
   id ||= job["child_thread"]
   abort "unknown child thread (run coderex report in the child)" unless id
   abort "cannot send to parent" if id == job["parent_thread"]
-  tasks.update(block, { "child_thread" => id }) unless job["child_thread"]
-  deliver(id, text)
+  # Arm before enqueueing so even a fast reply can wake the parent.
+  tasks.adjust_sends(block, id, 1)
+  return if deliver(id, text)
+  tasks.adjust_sends(block, id, -1)
+  abort "codex queue failed"
 end
 
 def resume_task(tasks, parent, job)

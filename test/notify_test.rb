@@ -33,6 +33,7 @@ class NotifyTest < Minitest::Test
       esac
     SH
     stub("codex", <<~'SH')
+      if test "$1" = mock-agent; then exec /bin/sleep 0.25; fi
       test "$1" = queue && test "$2" = --thread && test "$4" = --message || exit 56
       printf '%s %s\n' "$3" "$5" >> "$LOG"
     SH
@@ -56,11 +57,11 @@ class NotifyTest < Minitest::Test
     invoke("_child", SESSION, THREAD, "test-1", "--", *args)
   end
 
-  def report(state, block: BLOCK, id: "", kind: "", progress: nil)
+  def report(state, block: BLOCK, id: "", kind: "", progress: nil, file: @env["EVENTS"])
     record = { state: state, kind: kind, progress: progress, title: "SECRET", msg: "SECRET" }
     payload = { block_id: block, name: "program_status_changed", payload: { id: id, record: record } }
     event = { type: "block_event", payload: payload }
-    File.open(@env["EVENTS"], "a") { |f| f.puts JSON.generate(type: "session_event", payload: { event: event }) }
+    File.open(file, "a") { |f| f.puts JSON.generate(type: "session_event", payload: { event: event }) }
   end
 
   def notifications
@@ -106,6 +107,81 @@ class NotifyTest < Minitest::Test
     _, err, status = child("/bin/sleep", "0.25")
     assert status.success?, err
     assert_equal ["blocked kind=question", "blocked kind=permission", "done"], notifications
+  end
+
+  def test_codex_backoff_applies_only_to_automatic_done
+    7.times { report("working"); report("done") }
+    report("working")
+    report("blocked", kind: "permission")
+    report("working")
+    report("done")
+    report("working")
+    report("error")
+    report("working")
+    report("done")
+    report("working")
+    report("done")
+    _, err, status = child("codex", "mock-agent")
+    assert status.success?, err
+    assert_equal ["done", "blocked kind=permission", "done", "error", "done"], notifications
+  end
+
+  def test_non_codex_transitions_are_not_throttled
+    2.times { report("working"); report("done") }
+    assert child("/bin/sleep", "0.25").last.success?
+    assert_equal ["done", "done"], notifications
+  end
+
+  def test_send_rearms_each_queued_turn_even_if_another_turn_is_in_progress
+    @env["CLI"] = TOOL
+    @env["CHILD"] = "88888888-8888-7888-8888-888888888888"
+    report("working")
+    report("done")
+    FileUtils.cp(@env["EVENTS"], @env["EVENTS"] + ".turn")
+    report("working")
+    # Asking for permission, then resuming, still belongs to the current turn.
+    after_send = @env["EVENTS"] + ".resume"
+    report("working", progress: 90, file: after_send)
+    report("blocked", kind: "permission", file: after_send)
+    report("working", file: after_send)
+    report("done", file: after_send)
+    @env["JOB"] = File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")
+    stub("rex", <<~'SH')
+      case "$1 $2" in
+        "events "*)
+          cat "$EVENTS"
+          while ! test -f "$LOG.sent"; do sleep 0.02; done
+          cat "$EVENTS.resume" "$EVENTS.turn" "$EVENTS.turn" "$EVENTS.turn"
+          exec sleep 8 ;;
+        "block ls") echo "$REX_BLOCK" ;;
+        "block call")
+          case "$*" in
+            *process) printf '{"child":{"pid":%s},"foreground":{"name":"codex"}}\n' "$SUPERVISOR" ;;
+            *) echo "$SNAPSHOT" ;;
+          esac ;;
+      esac
+    SH
+    stub("codex", <<~'SH')
+      case "$1" in
+        resume)
+          export SUPERVISOR=$PPID
+          for i in $(seq 1 100); do
+            if test -s "$LOG" && grep -q '"state":"working"' "$JOB"; then break; fi
+            sleep 0.02
+          done
+          "$CLI" send "$REX_BLOCK" first || exit 1
+          "$CLI" send "$REX_BLOCK" second || exit 1
+          touch "$LOG.sent"
+          exec sleep 0.5 ;;
+        queue)
+          if test "$3" != "$CHILD"; then
+            printf '%s %s\n' "$3" "$5" >> "$LOG"
+          fi ;;
+      esac
+    SH
+    _, err, status = child("codex", "resume", @env["CHILD"])
+    assert status.success?, err
+    assert_equal ["done", "blocked kind=permission", "done", "done", "done"], notifications
   end
 
   def test_progress_is_visible_until_process_exits

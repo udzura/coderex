@@ -1,7 +1,7 @@
 SPINEL ?= spinel
 RUBY ?= ruby
 
-coderex: coderex.rb tasks.rb
+coderex: coderex.rb tasks.rb done_backoff.rb
 	$(SPINEL) --jobs=1 $< -o $@
 
 .PHONY: test
