@@ -4,6 +4,8 @@ require "fileutils"
 require "json"
 require "minitest/autorun"
 require "open3"
+require "rbconfig"
+require "shellwords"
 require "tmpdir"
 
 class CommandsTest < Minitest::Test
@@ -80,6 +82,42 @@ class CommandsTest < Minitest::Test
   def seed(*cmd)
     cli("notify", "review", "--cwd", @cwd, "--", "codex", *cmd)
     File.delete(File.join(@dir, "run"))
+  end
+
+  def delegate(tool, brief, ok: true)
+    script = File.expand_path("../skills/chief-of-staff/scripts/delegate.rb", __dir__)
+    env = @env.merge("LANG" => "en_US.UTF-8")
+    out, err, status = Open3.capture3(env, RbConfig.ruby, script, tool, "review", @cwd,
+                                      stdin_data: brief, unsetenv_others: true, chdir: @dir)
+    assert_equal ok, status.success?, err
+    out
+  end
+
+  def test_chief_delegates_one_literal_worker_prompt
+    tool = File.join(@dir, "bin with spaces", "coderex")
+    Dir.mkdir(File.dirname(tool))
+    File.symlink(TOOL, tool)
+    brief = "レビューのみ\n$(touch unexpected) 'quoted' $HOME"
+    assert_equal BLOCK, delegate(tool, brief).strip
+    args = log("run")
+    assert_equal @cwd, args.fetch(args.index("--cwd") + 1)
+    assert_equal ["--", "codex"], args.last(3).first(2)
+    prompt = args.last
+    assert_includes prompt, "$coderex-worker"
+    assert_includes prompt, brief
+    assert_equal [tool, "report", "開始"], Shellwords.split(prompt.lines.find { |l| l.include?(" report '開始'") })
+    refute File.exist?(File.join(@dir, "unexpected"))
+    delegate(tool, "same assignment", ok: false)
+    assert_equal args, log("run")
+  end
+
+  def test_chief_does_not_delegate_without_a_brief_or_when_listing_fails
+    delegate(TOOL, " \n", ok: false)
+    assert_empty log("run")
+    seed
+    stub("rex", "if test \"$1\" = block; then exit 4; fi\necho unexpected >> \"$HOME/run\"")
+    delegate(TOOL, "review", ok: false)
+    assert_empty log("run")
   end
 
   def test_notify_finds_itself_on_path_from_another_directory

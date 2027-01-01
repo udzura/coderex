@@ -15,6 +15,28 @@ make test
 
 ローカルの Rex と Codex CLI を使います。動作確認環境は macOS、Rex Server 2522、Codex CLI 0.180.0、Spinel 2026.11.29+10870 です。
 
+## Codex で Chief of Staff を使う
+
+普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。新しい仕事は親が別タブの [`$coderex-worker`](skills/coderex-worker/SKILL.md) に渡し、子が `report` で会話を登録します。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
+
+ビルド後、リポジトリのルートで両スキルを登録します。委譲用ヘルパーには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
+
+```sh
+skills="${CODEX_HOME:-$HOME/.codex}/skills"
+mkdir -p "$skills"
+ln -s "$PWD/skills/chief-of-staff" "$skills/"
+ln -s "$PWD/skills/coderex-worker" "$skills/"
+```
+
+Rex 内で新しく開いた Codex の会話に、次のように依頼します。
+
+```text
+$chief-of-staff このリポジトリの差分と導入手順のレビューを別々の子に依頼して。
+どちらも読み取りのみ。判断が必要な点と検証結果をまとめてください。
+```
+
+以後は同じ会話を使います。`/compact` 後も親は `ls --json` と管理メモを照合できます。長い仕事で別の管理先がない場合、親は目的・判断・確認先などを coderex の状態ディレクトリ内の `chief-of-staff/<親スレッドID>.md` に記録します。これはスキルの運用手順で、CLI が自動保存する内容とは別です。
+
 ## レビューを依頼する例
 
 Rex 上で動く親 Codex に、レビュー対象のディレクトリで次のコマンドを実行させます。子が使えるように実行ファイルの絶対パスを依頼文に含めます。

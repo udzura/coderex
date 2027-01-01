@@ -1,0 +1,4 @@
+interface:
+  display_name: "Chief of Staff"
+  short_description: "Rex 上の親 Codex から作業を割り振り、進捗と成果を確認する"
+  default_prompt: "$chief-of-staff を使い、私の窓口として現在の担当と判断待ちの項目を確認してください。"
