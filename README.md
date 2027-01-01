@@ -17,7 +17,7 @@ make test
 
 ## Codex で Chief of Staff を使う
 
-普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。新しい仕事は親が別タブの [`$coderex-worker`](skills/coderex-worker/SKILL.md) に渡し、子が `report` で会話を登録します。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
+普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は [`$coderex-worker`](skills/coderex-worker/SKILL.md) を別タブで `--no-done` 付きで起動します。子は `register` で会話を登録し、判断が必要なときと最終結果を伝えるときに `report` を使います。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
 
 ビルド後、リポジトリのルートで両スキルを登録します。委譲用ヘルパーには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
 
@@ -43,11 +43,11 @@ Rex 上で動く親 Codex に、レビュー対象のディレクトリで次の
 
 ```sh
 tool="$HOME/ghq/github.com/udzura/coderex/coderex"
-"$tool" notify review --cwd "$PWD" -- codex \
-  "最初に $tool report 開始 を実行してください。現在の差分をレビューし、ファイルを変更せず、最後に $tool report で要点を報告してください。"
+"$tool" notify review --cwd "$PWD" --no-done -- codex \
+  "最初に $tool register を実行してください。現在の差分をレビューし、ファイルを変更せず、最後に $tool report で要点を報告してください。"
 ```
 
-親は子のブロック ID を受け取ったら別の仕事を続けられます。開始報告が届いた後に、次の操作ができます。
+親は子のブロック ID を受け取ったら別の仕事を続けられます。`ls --json` で `child_thread` が登録されていれば追加の依頼を送れます。
 
 ```sh
 "$tool" ls
@@ -70,13 +70,14 @@ printf '%s\n' '確認した範囲はエラー処理です。' 'タイムアウ�
 | `coderex notify TASK [--cwd DIR] [--no-done] -- COMMAND [ARG ...]` | 同じ Rex セッションに新しいタブを開き、フォーカスを保ったまま子を起動します。終了後もタブを残します。 |
 | `coderex ls [--json]` | 今の親が起動したタスクを一覧表示します。子が報告した進捗率や待機理由、プロセスの稼働状態、ブロック ID を確認できます。JSON には作業ディレクトリとスレッド ID も含みます。 |
 | `coderex send TASK\|BLOCK TEXT` | 稼働中の子 Codex の会話に追加の依頼を送ります。 |
+| `coderex register` | 子 Codex が自身の会話 ID を登録します。親のキューには何も送りません。 |
 | `coderex report TEXT` | 子のブロックから、タスク名・ブロック ID・本文を JSON にして親に送ります。 |
 | `coderex resume TASK\|BLOCK [--no-done]` | 稼働中の子は既存のタブにフォーカスします。終了済みの子 Codex は元のディレクトリで `codex resume UUID` を新しい監視付きタブで起動します。初回の依頼や任意のコマンドは再実行しません。 |
 
 - `TASK` は英数字で始まる64文字以内の識別子です。英数字のほかに `-`、`_`、`.` を使えます。同名の子が複数稼働している場合は `ls` に表示される完全な `block:…` を指定します。
 - `send` と `report` の本文は1引数または `-` で標準入力から渡します。空白のみの本文は送れません。上限は16 KiB です。
 - 親の識別には `CODEX_THREAD_ID`、子の識別には `REX_BLOCK` を使います。新しい親スレッドから別の親の子は操作できません。同じ親であれば `/compact` の後も `ls` で確認できます。
-- 子の会話 ID は Rex の再開情報、明示的な `codex resume UUID`、または子 Codex が実行した `report` の `CODEX_THREAD_ID` から取得します。Rex が ID を報告しない環境では、子に最初に `report` を実行させてください。ID が不明な場合は送信と終了後の再開を拒否します。
+- 子の会話 ID は Rex の再開情報、明示的な `codex resume UUID`、または子 Codex が実行した `register` や `report` の `CODEX_THREAD_ID` から取得します。Rex が ID を報告しない環境では、子に最初に `register` を実行させてください。ID が不明な場合は送信と終了後の再開を拒否します。
 
 ## 通知と保存内容
 

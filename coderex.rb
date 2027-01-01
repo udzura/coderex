@@ -6,6 +6,7 @@ USAGE = <<~HELP
   usage: coderex notify TASK [--cwd DIR] [--no-done] -- COMMAND [ARG ...]
          coderex ls [--json]
          coderex send TASK|BLOCK TEXT|-
+         coderex register
          coderex report TEXT|-
          coderex resume TASK|BLOCK [--no-done]
 HELP
@@ -231,10 +232,16 @@ def main(args)
     puts USAGE
     return
   end
-  abort USAGE unless %w[notify ls send report resume _child].include?(mode)
+  abort USAGE unless %w[notify ls send register report resume _child].include?(mode)
   tasks = Tasks.new
   block = ENV["REX_BLOCK"].to_s
   abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
+  if mode == "register"
+    abort USAGE unless args.empty?
+    job = reporting_task(tasks, block)
+    abort "not a Codex task" unless job["program"] == "codex"
+    return
+  end
   return report(tasks, block, message_arg(args)) if mode == "report"
 
   session = mode == "_child" ? args.shift.to_s : ""
