@@ -144,6 +144,47 @@ class CommandsTest < Minitest::Test
     assert_equal [CHILD, text, CHILD, "--more"], log("queue")
   end
 
+  def test_no_done_is_forwarded_and_survives_resume
+    cli("notify", "review", "--no-done", "--cwd", @cwd, "--", "codex", "resume", CHILD)
+    assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+    refute JSON.parse(cli("ls", "--json")).first.fetch("notify_done")
+    cli("send", BLOCK, "follow up")
+    assert_equal [CHILD, "follow up"], log("queue")
+    record = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    refute JSON.parse(File.read(record)).key?("pending_sends")
+    @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK)
+    assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+  end
+
+  def test_legacy_record_keeps_completion_notifications_and_literal_argv
+    seed("resume", CHILD)
+    file = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    File.write(file, JSON.generate(JSON.parse(File.read(file)).except("notify_done")))
+    @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK)
+    assert_equal ["review", "--", "codex", "resume", CHILD], log("run").last(5)
+    refute_includes log("run"), "--no-done"
+  end
+
+  def test_resume_can_silence_an_old_task_only_after_it_closes
+    seed("resume", CHILD)
+    cli("resume", BLOCK, "--no-done", ok: false)
+    assert_empty log("focus")
+    assert_empty log("run")
+    @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK, "--no-done")
+    assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+  end
+
+  def test_no_done_is_only_an_option_before_the_separator
+    cli("notify", "review", "--no-done", "--no-done", "--", "codex", ok: false)
+    cli("notify", "review", "--no-done", "--", ok: false)
+    assert_empty log("run")
+    cli("notify", "review", "--", "codex", "--no-done")
+    assert_equal ["review", "--", "codex", "--no-done"], log("run").last(4)
+  end
+
   def test_ambiguous_task_requires_block_id
     seed
     @env["NEW_BLOCK"] = OTHER

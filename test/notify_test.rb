@@ -53,8 +53,9 @@ class NotifyTest < Minitest::Test
     Timeout.timeout(10) { Open3.capture3(@env, TOOL, *args) }
   end
 
-  def child(*args)
-    invoke("_child", SESSION, THREAD, "test-1", "--", *args)
+  def child(*args, notify_done: true)
+    options = notify_done ? [] : ["--no-done"]
+    invoke("_child", SESSION, THREAD, "test-1", *options, "--", *args)
   end
 
   def report(state, block: BLOCK, id: "", kind: "", progress: nil, file: @env["EVENTS"])
@@ -124,6 +125,44 @@ class NotifyTest < Minitest::Test
     _, err, status = child("codex", "mock-agent")
     assert status.success?, err
     assert_equal ["done", "blocked kind=permission", "done", "error", "done"], notifications
+  end
+
+  def test_no_done_records_success_without_queueing_turns_or_exit
+    20.times { report("working"); report("done"); report("idle") }
+    _, err, status = child("codex", "mock-agent", notify_done: false)
+    assert status.success?, err
+    refute File.exist?(@env["LOG"])
+    job = JSON.parse(File.read(File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")))
+    assert_equal [false, "done", 0], job.values_at("notify_done", "state", "exit_code")
+  end
+
+  def test_no_done_keeps_questions_permissions_auth_and_errors
+    %w[question permission auth].each do |kind|
+      report("working")
+      2.times { report("blocked", kind: kind) }
+      report("working")
+      report("done")
+    end
+    report("working")
+    report("error")
+    report("working")
+    report("done")
+    _, err, status = child("codex", "mock-agent", notify_done: false)
+    assert status.success?, err
+    assert_equal ["blocked kind=question", "blocked kind=permission", "blocked kind=auth", "error"], notifications
+  end
+
+  def test_no_done_preserves_nonzero_exit_after_success
+    report("working")
+    report("done")
+    _, _, status = child("/bin/sh", "-c", "sleep 0.25; exit 17", notify_done: false)
+    assert_equal 17, status.exitstatus
+    assert_equal ["error exit=17"], notifications
+  end
+
+  def test_no_done_skips_exit_fallback_without_a_status
+    assert child("/usr/bin/true", notify_done: false).last.success?
+    refute File.exist?(@env["LOG"])
   end
 
   def test_non_codex_transitions_are_not_throttled
