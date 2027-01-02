@@ -169,13 +169,22 @@ class NotifyTest < Minitest::Test
     @env["CLI"] = TOOL
     @env["CHILD"] = "88888888-8888-7888-8888-888888888888"
     10.times { report("working"); report("done") }
+    stub("rex", <<~'SH')
+      case "$1 $2" in
+        "events "*) cat "$EVENTS"; exec sleep 8 ;;
+        "block ls") echo "$REX_BLOCK" ;;
+        "block call") cat "$LOG.$5" ;;
+      esac
+    SH
     stub("codex", <<~'SH')
       if test "$1" = queue; then
         printf '%s\0' "$3" "$5" >> "$LOG"
         exit 0
       fi
       export CODEX_THREAD_ID="$CHILD"
-      export SNAPSHOT="{\"child\":{\"pid\":$PPID}}"
+      printf '{"child":{"pid":%s}}' "$PPID" > "$LOG.process"
+      printf '{"records":[{"program":"codex","owner":{"pid":%s},"chosen":true,"trusted":true,"command":["codex","resume","%s"]}]}' "$$" "$CHILD" > "$LOG.program_resume_records"
+      echo '{"records":[]}' > "$LOG.program_status"
       "$CLI" register || exit 1
       "$CLI" report 'tests passed' || exit 2
       exec sleep 0.25
@@ -305,6 +314,18 @@ class NotifyTest < Minitest::Test
     assert_includes messages, "#{THREAD} [coderex report]"
     assert_includes messages, '"text":"tests passed"'
     assert_includes messages, "state=done exit=0"
+  end
+
+  def test_plain_command_with_an_inherited_thread_still_reports_to_its_own_parent
+    script = <<~'SH'
+      export SNAPSHOT="{\"child\":{\"pid\":$PPID}}"
+      "$1" report "shell report"
+    SH
+    _, err, status = child("/bin/sh", "-c", script, "test", TOOL, notify_done: false)
+    assert status.success?, err
+    messages = File.read(@env["LOG"])
+    assert_includes messages, "#{THREAD} [coderex report]"
+    assert_includes messages, '"text":"shell report"'
   end
 
   def test_success_without_program_status

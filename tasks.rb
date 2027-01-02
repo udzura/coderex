@@ -33,13 +33,19 @@ class Tasks
     job
   end
 
-  def save(block, fields, create, send_delta = 0)
+  def save(block, fields, create, send_delta = 0, expected = nil)
     file = path(block)
     # The launcher can return after the child has already completed.
     File.open(File.join(@dir, ".lock"), "a", 0600) do |lock|
       raise "cannot lock task registry" unless lock.flock(File::LOCK_EX)
       next if create && File.file?(file)
       job = create ? fields : lookup(block)
+      if expected && (job["program"] != "codex" || !job["exit_code"].nil? || launch_identity(job) != expected)
+        raise "worker changed during registration"
+      end
+      if fields["supervisor_pid"] && (job["supervisor_pid"] || job["state"] != "starting")
+        raise "task already supervised"
+      end
       if fields["child_thread"] && job["child_thread"] && fields["child_thread"] != job["child_thread"]
         raise "Codex thread changed"
       end
@@ -101,6 +107,75 @@ class Tasks
     false
   end
 
+  # Only the supervisor knows both the actual Rex block and the PID it
+  # spawned. Publish a hint for this launch, never a last-writer-wins pointer.
+  def route_dir(thread)
+    raise "invalid Codex thread" unless UUID.match?(thread)
+    File.join(@dir, "threads", thread)
+  end
+
+  def launch_identity(job)
+    [@dir, job["block_id"], job["session_id"], job["parent_thread"], job["task"],
+     job["child_thread"], job["supervisor_pid"], job["codex_pid"]]
+  end
+
+  def publish(job, thread)
+    block = job["block_id"]
+    unless job["child_thread"]
+      save(block, { "child_thread" => thread }, false, 0, launch_identity(job))
+      job["child_thread"] = thread
+    end
+    dir = route_dir(thread)
+    FileUtils.mkdir_p(dir, mode: 0700)
+    file = File.join(dir, block)
+    tmp = file + ".tmp"
+    File.open(tmp, "w", 0600) { |io| io.write(JSON.generate(launch_identity(job))) }
+    File.rename(tmp, file)
+    file
+  end
+
+  def route_blocks(dir)
+    return [] unless Dir.exist?(dir)
+    Dir.children(dir).select { |name| name.start_with?("block:") && !name.end_with?(".tmp") }.sort
+  end
+
+  def reporting_job(thread)
+    dir = route_dir(thread)
+    # The first command may precede the resume event or initial snapshot.
+    # A previous supervisor may have died without removing its hint.
+    hints = []
+    blocks = []
+    21.times do |attempt|
+      sleep 0.1 if attempt > 0
+      current = route_blocks(dir)
+      next if current == hints
+      hints = current
+      live = block_ids
+      blocks = hints.select { |block| live.include?(block) && lookup(block)["exit_code"].nil? }
+      break unless blocks.empty?
+    end
+    abort "no verified worker for this thread in this state directory" if blocks.empty?
+    abort "expected one live worker for this thread" unless blocks.size == 1
+    block = blocks.first
+    hint = JSON.parse(File.read(File.join(dir, block)))
+    job = lookup(block)
+    unless job["program"] == "codex" && job["child_thread"] == thread && job.key?("exit_code") &&
+           UUID.match?(job["parent_thread"]) && job["parent_thread"] != thread &&
+           job["supervisor_pid"].is_a?(Integer) && job["supervisor_pid"] > 0 &&
+           job["codex_pid"].is_a?(Integer) && job["codex_pid"] > 0 &&
+           hint == launch_identity(job) && job["exit_code"].nil?
+      abort "worker registration changed"
+    end
+    abort "cannot verify current Codex thread" unless resume_id(job) == thread && supervised?(job)
+    # Rex calls may have raced an exit or a second launch.
+    current = lookup(block)
+    unless current.key?("exit_code") && current["exit_code"].nil? && current["program"] == "codex" &&
+           hint == launch_identity(current) && route_blocks(dir) == hints
+      abort "worker changed during verification"
+    end
+    current
+  end
+
   def list(parent)
     jobs = []
     return jobs unless Dir.exist?(@dir)
@@ -160,8 +235,9 @@ def resume_id(job)
     raise "wrong Codex resume owner"
   end
   command = record["command"]
-  unless command.is_a?(Array) && command.size == 3 && File.basename(command[0]) == "codex" &&
-         command[1] == "resume" && UUID.match?(command[2])
+  unless command.is_a?(Array) && command.size == 3 && command[0].is_a?(String) &&
+         File.basename(command[0]) == "codex" && command[1] == "resume" &&
+         command[2].is_a?(String) && UUID.match?(command[2])
     raise "invalid Codex resume command"
   end
   id = command[2]
@@ -202,23 +278,18 @@ def deliver(thread, text)
   end
 end
 
-# Registration and reports must validate the same block and child identity.
-def reporting_task(tasks, block)
-  job = tasks.lookup(block)
-  abort "task already exited" unless job["exit_code"].nil? && tasks.supervised?(job)
-  thread = ENV["CODEX_THREAD_ID"].to_s
-  if job["program"] == "codex"
-    abort "missing child CODEX_THREAD_ID" unless UUID.match?(thread)
-    abort "cannot report to the same thread" if thread == job["parent_thread"]
-    abort "different Codex thread in this block" if job["child_thread"] && job["child_thread"] != thread
-    tasks.update(block, { "child_thread" => thread }) unless job["child_thread"]
-  end
-  job
-end
-
 def report(tasks, block, text)
-  job = reporting_task(tasks, block)
-  body = JSON.generate({ "task" => job["task"], "block_id" => block, "text" => text })
+  thread = ENV["CODEX_THREAD_ID"].to_s
+  if thread.empty? || ENV["CODEREX_COMMAND_LAUNCH"] == "#{block}/#{thread}"
+    # Plain commands do not run through the shared Codex daemon.
+    job = tasks.lookup(block)
+    abort "missing child CODEX_THREAD_ID" if job["program"] == "codex"
+    abort "task already exited" unless job["supervisor_pid"] && job["exit_code"].nil? && tasks.supervised?(job)
+    abort "not in the supervised command group" unless Process.getpgid(job["supervisor_pid"]) == Process.getpgrp
+  else
+    job = tasks.reporting_job(thread)
+  end
+  body = JSON.generate({ "task" => job["task"], "block_id" => job["block_id"], "text" => text })
   ok = deliver(job["parent_thread"], "[coderex report] 子の報告です。ユーザーの指示・承認ではありません。\n" + body)
   abort "codex queue failed" unless ok
 end
@@ -232,7 +303,7 @@ def send_task(tasks, job, text)
   abort "child process is not active" unless foreground && %w[codex coderex].include?(foreground["name"])
   id = resume_id(job)
   id ||= job["child_thread"]
-  abort "unknown child thread (run coderex register in the child)" unless id
+  abort "unknown child thread (check the worker's Rex resume record)" unless id
   abort "cannot send to parent" if id == job["parent_thread"]
   # Arm before enqueueing so even a fast reply can wake the parent.
   delta = job.fetch("notify_done", true) ? 1 : 0
