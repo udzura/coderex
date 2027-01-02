@@ -139,7 +139,7 @@ class WatchTest < Minitest::Test
       run.each_cons(2) do |flag, spec|
         next unless flag == "--env"
         key, value = spec.split("=", 2)
-        assert_includes %w[CODEX_THREAD_ID CODEREX_STATE_DIR REX_BIN_DIR], key
+        assert_includes %w[CODEX_THREAD_ID CODEREX_STATE_DIR REX_BIN_DIR NO_COLOR], key
         assert_nil value if key == "CODEX_THREAD_ID"
         env[key] = value || @env.fetch(key)
       end
@@ -151,7 +151,9 @@ class WatchTest < Minitest::Test
   end
 
   def test_parent_session_environment_and_duplicate_launch
+    @env["TERM"] = "dumb" # The launcher and the Rex terminal can have different capabilities.
     launch { assert_includes reject_launch, "already" }
+    refute_includes log.flatten, "NO_COLOR=1"
     assert_includes screen, "60秒"
     assert_equal [[%w[ls --json], @cwd, [THREAD, VIEW, "#{@cwd}/my state", @dir]]], log("calls")
     assert_includes reject_launch, "already"
@@ -161,8 +163,11 @@ class WatchTest < Minitest::Test
     refute_includes log.flatten, "PRIVATE"
     stop_view
     File.truncate("#{@dir}/rex.log", 0)
+    @env["NO_COLOR"] = "PRIVATE"
     launch("15")
     assert_includes screen, "15秒"
+    assert_includes log.find { |args| args.first == "run" }, "NO_COLOR=1"
+    refute_includes log.flatten, "PRIVATE"
   end
 
   def test_resumed_parent_without_a_rex_trust_rule
@@ -256,10 +261,10 @@ class WatchTest < Minitest::Test
     text = start_view
     assert_includes text, "担当 8件"
     assert_includes text, "判断待ち 2  エラー 1  作業中 1  待機 2  非稼働 2"
-    assert_match(/tests +判断待ち +2分 +- 承認 0%/, text)
+    assert_match(/tests +承認待ち +2分 +- 0%/, text)
     assert_match(/api \(333333\) +作業中 +2分 +- 30%/, text)
     assert_match(/api \(222222\) +待機 +2分 +-/, text)
-    assert_match(/build +非稼働 +2分 +- エラー exit=7/, text)
+    assert_match(/build +異常終了 +2分 +exit=7 -/, text)
     refute_match(/PRIVATE|exit=0|exit=31|#{THREAD}/, text)
   end
 
@@ -329,10 +334,10 @@ class WatchTest < Minitest::Test
     end
     File.write("#{@dir}/jobs", JSON.generate(jobs))
     [[14, 48], [14, 32], [5, 28]].each do |rows, columns|
-      raw = terminal(rows, columns, "NO_COLOR" => "1")
+      raw = terminal(rows, columns)
       assert raw.valid_encoding?
       assert raw.end_with?("\e[?7h\e[?1049l")
-      frame = raw.split("\e[?7l").last.split("\e[?7h").first
+      frame = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "")
       lines = frame.lines(chomp: true)
       assert_equal rows, lines.size
       lines.each do |line|
@@ -342,10 +347,73 @@ class WatchTest < Minitest::Test
       end
       if rows == 14
         assert_equal 11, lines.grep(/^t\d/).size
-        assert_match(/か\u3099👩🏽‍💻e\u0301🇯🇵!…$/, frame) if columns == 32
+        assert_match(/か\u3099👩🏽‍💻e\u0301🇯🇵!試…$/, frame) if columns == 32
       else
         assert_equal "ほか 9件", lines.last
       end
+    end
+  end
+
+  def test_similar_names_and_important_details_survive_narrow_splits
+    info = { summary: "確認を進めています", summary_at: Time.now.to_i - 130 }
+    jobs = [job("coderex-watch-dev", "working", **info),
+            job("coderex-name-dev", "blocked", **info, kind: "permission", first_turn: "waiting"),
+            job("coderex-skills", "blocked", **info, kind: "question"),
+            job("niao-disco-local", "blocked", **info, kind: "auth"),
+            job("niao-disco-dev", "error", false, **info, exit_code: 127)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    [28, 32, 40, 48, 80].each do |width|
+      raw = terminal(14, width)
+      assert_includes raw, "\e[33m承認待ち\e[0m"
+      assert_includes raw, "\e[31m異常終了\e[0m"
+      rows = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "").lines(chomp: true).drop(3)
+      assert_equal 5, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
+      assert_match(/nam\S* +承認待ち +2分 +仮/, rows[0])
+      assert_match(/ski\S* +質問待ち +2分 +確/, rows[1])
+      assert_match(/loc\S* +認証待ち +2分 +確/, rows[2])
+      assert_match(/wat\S* +作業中 +2分 +確/, rows[3])
+      assert_match(/dev +異常終了 +2分 +exit=127/, rows[4])
+      assert_includes rows[4], "確認" if width >= 40
+      rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
+    end
+  end
+
+  def test_abbreviations_stay_distinct_even_when_words_and_initials_overlap
+    tasks = %w[coderex-watch-dev coderex-name-dev coderex-skills niao-disco-local niao-disco-dev
+               coderex-watch coderex-name coderex-watch-pr coderex-name-pr niao-ui-local niao-ui-dev
+               extra-runner1-dev extra-runner2-dev]
+    jobs = tasks.map { |name| job(name, "working", summary: name, summary_at: Time.now.to_i) }
+    jobs = JSON.parse(JSON.generate(jobs))
+    [28, 32, 40, 48].each do |width|
+      rows = WatchDisplay.new(jobs.size + 3, width).lines(jobs, 60).drop(3)
+      assert rows.any? { |row| row.split.first.include?("#") }, rows.join("\n")
+      assert_equal jobs.size, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
+      rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
+    end
+  end
+
+  def test_color_is_limited_to_labels_and_reset_on_refresh_and_exit
+    jobs = [job("api", "working", summary: "エラーを検証中", summary_at: Time.now.to_i),
+            job("ci", "blocked"), job("db", "error"), job("ui", "idle"), job("ops", "closed", false)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    raw = terminal(14, 40)
+    { "作業中" => 36, "判断待ち" => 33, "エラー" => 31, "待機" => 2, "非稼働" => 2 }.each do |label, code|
+      assert_includes raw, "\e[#{code}m#{label}\e[0m"
+    end
+    assert_includes raw, "エラーを検証中"
+    assert raw.end_with?("\e[0m\e[?7h\e[0m\e[?7h\e[?1049l")
+    File.write("#{@dir}/fail", "")
+    failed = terminal(14, 40)
+    assert_includes failed, "\e[31m取得失敗\e[0m"
+    refute_match(/PRIVATE|0件/, failed)
+  end
+
+  def test_no_color_on_dumb_terminal_opt_out_or_pipe
+    File.write("#{@dir}/jobs", JSON.generate([job("api", "working")]))
+    @env["TERM"] = "xterm-256color"
+    [terminal(14, 40, "NO_COLOR" => "1"), terminal(14, 40, "TERM" => "dumb"), start_view].each do |raw|
+      assert_includes raw, "作業中"
+      refute_match(/\e\[[\d;]*m/, raw)
     end
   end
 

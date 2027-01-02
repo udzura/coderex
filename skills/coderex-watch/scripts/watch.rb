@@ -89,10 +89,12 @@ end
 def launch(tool, seconds, lock)
   rex = rex_path
   session = parent_session(rex)
+  # TERM and tty capability belong to the new Rex pane, not the launcher.
+  color_env = ENV.key?("NO_COLOR") ? ["--env", "NO_COLOR=1"] : []
   created = JSON.parse(output(rex, "run", "-s", session, "--focus=false", "--shell=none", "--json",
                               "--label", LABEL, "--cwd", Dir.pwd, "--env", "CODEX_THREAD_ID",
                               "--env", "CODEREX_STATE_DIR=#{state_dir}", "--env", "REX_BIN_DIR=#{File.dirname(rex)}",
-                              "--", RbConfig.ruby, File.expand_path(__FILE__), "--view", tool, seconds.to_s))
+                              *color_env, "--", RbConfig.ruby, File.expand_path(__FILE__), "--view", tool, seconds.to_s))
   block = created.fetch("block_ids").first
   window = created.fetch("window_id")
   raise unless /\Ablock:#{UUID}\z/.match?(block) && /\Awindow:#{UUID}\z/.match?(window)
@@ -126,19 +128,21 @@ end
 
 def view(tool, seconds)
   STDOUT.sync = true
-  print "\e[?1049h"
+  color = STDOUT.tty? && ENV["TERM"] != "dumb" && !ENV.key?("NO_COLOR")
+  reset = color ? "\e[0m" : ""
+  print "\e[?1049h", reset
   loop do
     jobs = current_jobs(tool)
     rows, columns = STDOUT.tty? ? STDOUT.winsize : [0, 0]
-    display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns)
+    display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns, color: color)
     lines = display.lines(jobs, seconds)
-    print "\e[H\e[2J\e[?7l", lines.join("\n"), "\e[?7h"
+    print "\e[H\e[2J\e[?7l", lines.join("\n"), reset, "\e[?7h"
     sleep seconds
   end
 rescue Interrupt
   # Ctrl-C closes the foreground view.
 ensure
-  print "\e[?7h\e[?1049l"
+  print reset, "\e[?7h\e[?1049l"
 end
 
 viewing = ARGV.first == "--view"
