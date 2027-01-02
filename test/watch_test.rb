@@ -407,6 +407,81 @@ class WatchTest < Minitest::Test
     assert_operator frame.lines.size, :<=, 14
   end
 
+  def test_page_keys_and_resize_reuse_the_same_snapshot_and_restore_the_terminal
+    jobs = 14.times.map do |i|
+      job("task%02d" % i, i < 3 ? "working" : "idle", summary: "確認" * 18, summary_at: Time.now.to_i)
+    end
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    raw = terminal(14, 78, { "NO_COLOR" => "1" }) do |master, pid, first|
+      assert_includes first, "1/3 n次 p前 ほか 9件"
+      all = first.scan(/task\d+/)
+      File.write("#{@dir}/jobs", "[]")
+      master.write("n")
+      second = read_frame(master)
+      assert_includes second, "2/3"
+      all.concat(second.scan(/task\d+/))
+      master.write("n")
+      last = read_frame(master)
+      assert_includes last, "3/3 n次 p前 ほか 10件"
+      assert_equal jobs.map { |j| j[:task] }, all + last.scan(/task\d+/)
+      master.write("p")
+      assert_equal second, read_frame(master)
+
+      master.winsize = [34, 78]
+      Process.kill("WINCH", pid)
+      wide = read_frame(master)
+      assert_equal 14, wide.scan(/task\d+/).size
+      refute_includes wide, "n次"
+      assert master.echo?, "keyboard mode was not restored on a single page"
+      master.winsize = [6, 32]
+      Process.kill("WINCH", pid)
+      small = read_frame(master)
+      assert_includes small, "1/14"
+      assert_match(/^ta~00 +作業中/, small)
+      refute_match(/\e\[[\d;]*m/, small)
+      assert_equal 1, log("calls").size
+    end
+    assert raw.end_with?("\e[?7h\e[?1049l")
+    assert File.zero?("#{@cwd}/my state/watch/#{THREAD}")
+  end
+
+  def test_two_digit_page_and_hidden_counts_fit_a_narrow_footer
+    jobs = 14.times.map { |i| job("t#{i}", "idle", summary: "確認中", summary_at: Time.now.to_i) }
+    lines = WatchDisplay.new(6, 24).lines(JSON.parse(JSON.generate(jobs)), 60, page: 13)
+    assert_equal "14/14 n次 p前 ほか 13件", lines.last
+  end
+
+  def test_one_wrapped_entry_needs_no_pager_even_at_three_rows
+    jobs = [job("api", "working", summary: "確認" * 5, summary_at: Time.now.to_i)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    raw = terminal(3, 32)
+    assert_includes raw, "担当 1件"
+    assert_includes raw, "api"
+    refute_match(/n次|ほか|…/, raw)
+  end
+
+  def test_page_keys_do_not_postpone_refresh_or_read_from_a_pipe
+    jobs = 14.times.map { |i| job("work%02d" % i, "idle", summary: "確認" * 18, summary_at: Time.now.to_i) }
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    text = start_view
+    assert_includes text, "ほか"
+    refute_includes text, "n次"
+    stop_view
+    terminal(14, 78, {}, "3") do |master, _, _|
+      start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      File.write("#{@dir}/jobs", "[]")
+      assert_nil IO.select([master], nil, nil, 1.5)
+      master.write("n")
+      assert_includes read_frame(master), "2/3"
+      assert_equal 2, log("calls").size
+      refreshed = read_frame(master)
+      assert_in_delta 3, Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, 1
+      assert_includes refreshed, "担当 0件"
+      refute_includes refreshed, "n次"
+      assert_equal 3, log("calls").size
+    end
+  end
+
   def test_split_terminal_wraps_whole_graphemes_and_counts_hidden_jobs
     message = "か\u3099👩🏽‍💻e\u0301🇯🇵!" + "試験" * 30
     jobs = 11.times.map do |i|
@@ -429,7 +504,7 @@ class WatchTest < Minitest::Test
       assert_equal shown, lines.grep(/^t\d/).size
       assert_equal shown, lines.grep(/^ +[試験]+…$/).size
       assert_match(/か\u3099👩🏽‍💻e\u0301🇯🇵!試験$/, lines[3]) if columns == 32
-      assert_equal "ほか #{jobs.size - shown}件", lines.last if shown < jobs.size
+      assert lines.last.end_with?("ほか #{jobs.size - shown}件") if shown < jobs.size
     end
   end
 

@@ -126,9 +126,32 @@ rescue StandardError
   nil # Distinguish a failed query from a successful empty result.
 end
 
+# Return a page offset for a key, zero for a resize, or nil at the fetch deadline.
+def wait_for_change(resized, deadline, input)
+  readers = [resized]
+  readers << input if input
+  loop do
+    remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    return unless remaining.positive?
+    ready = IO.select(readers, nil, nil, remaining)
+    return unless ready
+    if ready.first.include?(resized)
+      resized.read_nonblock(4096) # Coalesce a burst of resize events.
+      return 0
+    end
+    case input.read(1)
+    when "\x03" then raise Interrupt
+    when "n" then return 1
+    when "p" then return -1
+    when nil then readers.delete(input)
+    end
+  end
+end
+
 def view(tool, seconds)
   STDOUT.sync = true
   tty = STDOUT.tty?
+  page = 0 if tty && STDIN.tty?
   color = tty && ENV["TERM"] != "dumb" && !ENV.key?("NO_COLOR")
   reset = color ? "\e[0m" : ""
   print "\e[?1049h", reset
@@ -142,11 +165,16 @@ def view(tool, seconds)
       loop do
         rows, columns = tty ? STDOUT.winsize : [0, 0]
         display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns, color: color)
-        lines = display.lines(jobs, seconds, fetched_at)
+        lines = display.lines(jobs, seconds, fetched_at, page: page)
         print "\e[H\e[2J\e[?7l", lines.join("\n"), reset, "\e[?7h"
-        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        break unless remaining.positive? && IO.select([resized], nil, nil, remaining)
-        resized.read_nonblock(4096) # Coalesce a burst of resize events.
+        page = display.page if page
+        change = if page && display.page_count > 1
+                   STDIN.raw(intr: true) { |input| wait_for_change(resized, deadline, input) }
+                 else
+                   wait_for_change(resized, deadline, nil)
+                 end
+        break unless change
+        page += change if page
       end
     end
   ensure

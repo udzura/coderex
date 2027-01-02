@@ -14,7 +14,11 @@ class WatchDisplay
     @width = columns - 1 # Leave the rightmost cell empty even on the last line.
   end
 
-  def lines(jobs, seconds, now = Time.now)
+  attr_reader :page, :page_count
+
+  def lines(jobs, seconds, now = Time.now, page: nil)
+    @page = 0
+    @page_count = 1
     title = "#{now.strftime('%H:%M:%S')}  #{seconds}秒ごと  Ctrl-C"
     title = "coderex-watch  #{title}" if @width >= 42
     lines = [clip(title)]
@@ -37,6 +41,7 @@ class WatchDisplay
     end
     heading = clip(columns("担当", "状態", "経過") + "現況")
     count = entries.sum(&:size)
+    return [lines.last] + entries.flatten(1) if @height == 3 && count == 2
     if count + lines.size <= @height
       lines << heading if count + lines.size < @height
       return lines + entries.flatten(1)
@@ -45,9 +50,27 @@ class WatchDisplay
     # Leave room for one complete entry and the number of hidden sessions.
     lines = lines.last(@height - 3) if @height < 5
     lines << heading if @height >= 6
-    space = @height - lines.size - 1
-    visible = entries.take_while { |entry| (space -= entry.size) >= 0 }
-    lines + visible.flatten(1) + [clip("ほか #{jobs.size - visible.size}件")]
+    capacity = @height - lines.size - 1
+    pages = [[]]
+    space = capacity
+    entries.each do |entry|
+      if entry.size > space
+        pages << []
+        space = capacity
+      end
+      pages.last << entry
+      space -= entry.size
+    end
+
+    @page_count = pages.size
+    @page = (page || 0).clamp(0, @page_count - 1)
+    visible = pages[@page]
+    footer = "ほか #{jobs.size - visible.size}件"
+    if page
+      keys = @width < 23 ? "n/p" : "n次 p前"
+      footer = "#{@page + 1}/#{@page_count} #{keys} #{footer}"
+    end
+    lines + visible.flatten(1) + [clip(footer)]
   end
 
   private
