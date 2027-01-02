@@ -268,7 +268,7 @@ class WatchTest < Minitest::Test
     refute_match(/PRIVATE|exit=0|exit=31|#{THREAD}/, text)
   end
 
-  def test_active_jobs_first_then_each_group_by_unrounded_display_age
+  def test_working_blocked_waiting_inactive_then_unrounded_display_age
     now = 10_000
     jobs = [
       job("api", "working", updated_at: now - 1, summary: "確認中", summary_at: now - 175),
@@ -278,14 +278,18 @@ class WatchTest < Minitest::Test
       job("ask", "blocked", updated_at: now - 9, summary: "PRIVATE", summary_at: now - 2, first_turn: "failed"),
       job("web", "running", updated_at: now - 3, summary: "準備中", summary_at: now - 121, first_turn: "waiting"),
       job("bad", "error", updated_at: now - 8, summary: "\e[31mPRIVATE", summary_at: now - 1),
-      job("ui", "idle", updated_at: now - 5)
+      job("ui", "idle", updated_at: now - 5),
+      job("auth", "blocked", kind: "auth", updated_at: now - 7),
+      job("stop", "error", false, exit_code: 7, updated_at: now - 1),
+      job("other", "unknown", updated_at: now - 10)
     ]
     lines = WatchDisplay.new(14, 80).lines(JSON.parse(JSON.generate(jobs)), 60, Time.at(now))
     rows = lines.drop(3)
-    assert_equal %w[web cli api ui old bad ask db], rows.map { |row| row.split.first }
+    assert_equal %w[web cli api auth bad ask ui other db stop old], rows.map { |row| row.split.first }
     assert_equal 3, rows.first(3).grep(/2分/).size
     assert_includes rows.first, "仮 準備中"
-    assert_match(/old +非稼働 +6秒/, rows[4])
+    assert_match(/stop +異常終了 +1秒 +exit=7/, rows[-2])
+    assert_match(/old +非稼働 +6秒/, rows.last)
     refute_includes lines.join, "PRIVATE"
   end
 
@@ -293,20 +297,20 @@ class WatchTest < Minitest::Test
     jobs = [
       job("zzz", "blocked", block_id: STALE),
       job("ops", "done"),
-      job("api", "error", block_id: PARENT.sub(/.{6}\z/, "000000")),
+      job("api", "done", block_id: PARENT.sub(/.{6}\z/, "000000")),
       job("api", "idle", block_id: STALE.sub(/.{6}\z/, "ffffff")),
-      job("aaa", "done", block_id: VIEW)
+      job("aaa", "done", false, block_id: VIEW)
     ]
     jobs.each { |job| job[:updated_at] = 900 }
     jobs = JSON.parse(JSON.generate(jobs))
     display = WatchDisplay.new(6, 80)
     pages = 3.times.map { |page| display.lines(jobs, 60, Time.at(1000), page: page) }
     assert_equal 3, display.page_count
-    assert_match(/^aaa /, pages[0][3])
+    assert_match(/^zzz /, pages[0][3])
     assert_match(/^api \(ffffff\)/, pages[0][4])
     assert_match(/^api \(000000\)/, pages[1][3])
     assert_match(/^ops /, pages[1][4])
-    assert_match(/^zzz /, pages[2][3])
+    assert_match(/^aaa /, pages[2][3])
   end
 
   def test_milestones_are_per_block_and_use_their_own_timestamp
@@ -601,9 +605,9 @@ class WatchTest < Minitest::Test
       assert_match(/wat\S* +作業中 +2分 +確/, rows[0])
       assert_match(/nam\S* +承認待ち +2分 +仮/, rows[1])
       assert_match(/ski\S* +質問待ち +2分 +確/, rows[2])
-      assert_match(/dev +異常終了 +2分 +exit=127/, rows[3])
-      assert_match(/loc\S* +認証待ち +2分 +確/, rows[4])
-      assert_includes rows[3], "確認" if width >= 40
+      assert_match(/loc\S* +認証待ち +2分 +確/, rows[3])
+      assert_match(/dev +異常終了 +2分 +exit=127/, rows[4])
+      assert_includes rows[4], "確認" if width >= 40
       rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
     end
   end

@@ -3,6 +3,7 @@
 class WatchDisplay
   STATES = { "blocked" => "判断待ち", "error" => "エラー", "working" => "作業中",
              "starting" => "起動中", "running" => "稼働中", "done" => "待機", "idle" => "待機" }.freeze
+  LIVE_PRIORITY = { "working" => 0, "running" => 0, "starting" => 0, "blocked" => 1, "error" => 1 }.freeze
   KINDS = { "question" => "質問", "permission" => "承認", "auth" => "認証" }.freeze
 
   COLORS = { "作業中" => 36, "判断待ち" => 33, "エラー" => 31, "取得失敗" => 31,
@@ -38,8 +39,8 @@ class WatchDisplay
       members.map do |job|
         text = milestone(job, now.to_i)
         at = text ? job["summary_at"] : job["updated_at"]
-        active = job["live"] && %w[working running starting].include?(job["state"])
-        key = [active ? 0 : 1, -at, job["task"], job["block_id"]]
+        priority = job["live"] ? LIVE_PRIORITY.fetch(job["state"], 2) : 3
+        key = [priority, -at, job["task"], job["block_id"]]
         [key, row(job, labels.fetch(job), state, text, elapsed(now.to_i - at))]
       end
     end.sort_by(&:first).map(&:last)
