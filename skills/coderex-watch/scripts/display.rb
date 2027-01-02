@@ -30,16 +30,24 @@ class WatchDisplay
 
     @age_width = @width < 40 ? 4 : 6
     labels = task_labels(jobs)
-    lines << columns("担当", "状態", "経過", "現況") if @height >= jobs.size + 3
-    order.each do |state|
-      groups[state].sort_by { |job| job["task"] }.each do |job|
-        lines << row(job, labels.fetch(job), state, now.to_i)
+    entries = order.flat_map do |state|
+      groups[state].sort_by { |job| job["task"] }.map do |job|
+        row(job, labels.fetch(job), state, now.to_i)
       end
     end
-    if lines.size > @height
-      lines = lines.take(@height - 1) << clip("ほか #{lines.size - @height + 1}件")
+    heading = clip(columns("担当", "状態", "経過") + "現況")
+    count = entries.sum(&:size)
+    if count + lines.size <= @height
+      lines << heading if count + lines.size < @height
+      return lines + entries.flatten(1)
     end
-    lines
+
+    # Leave room for one complete entry and the number of hidden sessions.
+    lines = lines.last(@height - 3) if @height < 5
+    lines << heading if @height >= 6
+    space = @height - lines.size - 1
+    visible = entries.take_while { |entry| (space -= entry.size) >= 0 }
+    lines + visible.flatten(1) + [clip("ほか #{jobs.size - visible.size}件")]
   end
 
   private
@@ -69,19 +77,24 @@ class WatchDisplay
     text.size + text.count("^ -~")
   end
 
-  def clip(text)
-    return "" if @width <= 0
-    return text if cells(text) <= @width
+  def split_cells(text, width)
+    return [text, ""] if cells(text) <= width
 
     used = cut = 0
     text.each_grapheme_cluster do |glyph|
       narrow = /\A[ -~\uFF61-\uFF9F]\p{M}*\z/.match?(glyph) && !glyph.match?(/[\uFE0F\u20E3]/)
       used += narrow ? 1 : 2
-      return text[0, cut] + "…" if used > @width && @width >= 2
-      return "" if used > @width
-      cut += glyph.size if used <= @width - 2
+      break if used > width
+      cut += glyph.size
     end
-    text
+    [text[0, cut], text[cut..]]
+  end
+
+  def clip(text, width = @width)
+    return "" if width <= 0
+    line, rest = split_cells(text, width)
+    return line if rest.empty?
+    width >= 2 ? split_cells(line, width - 2).first + "…" : ""
   end
 
   def milestone(job, now)
@@ -164,17 +177,9 @@ class WatchDisplay
     name
   end
 
-  def columns(name, state, age, body, code = nil)
+  def columns(name, state, age)
     fields = [[name, @task_width], [state, 8], [age, @age_width]]
-    prefix = fields.map { |text, width| text.ljust(width - text.count("^ -~")) }.join(" ") + " "
-    if code
-      # Reserve the entire exit code before considering an ellipsis for the message.
-      room = @width - cells(prefix)
-      note = "exit=#{code}"
-      note = code.to_s if note.size > room
-      body = room >= note.size + 3 ? "#{note} #{body}" : note
-    end
-    clip(prefix + body)
+    fields.map { |text, width| text.ljust(width - text.count("^ -~")) }.join(" ") + " "
   end
 
   def row(job, name, state, now)
@@ -190,10 +195,25 @@ class WatchDisplay
 
     code, pct = job.values_at("exit_code", "progress")
     body = text || "-"
-    code = nil unless code.is_a?(Integer) && (state == "エラー" || (!job["live"] && !text))
     if !text && %w[working blocked].include?(job["state"]) && pct.is_a?(Integer) && pct.between?(0, 100)
       body += " #{pct}%"
     end
-    paint(columns(name, label, age, body, code), label, state)
+    prefix = columns(name, label, age)
+    indent = cells(prefix)
+    room = @width - indent
+    if code.is_a?(Integer) && (state == "エラー" || (!job["live"] && !text))
+      note = "exit=#{code}"
+      note = code.to_s if note.size > room
+      prefix += note
+      prefix += " " if room > note.size
+      body = "" if !text && room < note.size + 3
+    end
+    available = @width - cells(prefix)
+    return [paint(clip(prefix + body), label, state)] if !text || room < 2 || available.negative?
+
+    first, rest = split_cells(body, available)
+    entry = [paint(prefix + first, label, state)]
+    entry << " " * indent + clip(rest, room) unless rest.empty?
+    entry
   end
 end
