@@ -17,9 +17,11 @@ make test
 
 ## Codex で Chief of Staff を使う
 
-普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は目的や優先順位を整理し、調査・実装・スキル作成などの実作業は原則として子に任せ、成果と根拠、判断が必要な点を取りまとめます。
+普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は目的や優先順位を整理し、成果と根拠、判断が必要な点を取りまとめます。単発の調査やスキル作成、日報の執筆も、原則として Rex の別タブで動く子 Codex が担当します。
 
-継続する仕事では、親が [`$coderex-worker`](skills/coderex-worker/SKILL.md) を別タブで `--no-done` 付きで起動します。子は `register` で会話を登録し、判断が必要なときと最終結果を伝えるときに `report` を使います。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
+親は `coderex ls --json` で担当を確認し、稼働中の担当には `coderex send` で依頼します。適切な担当がいなければ [delegate.rb](skills/chief-of-staff/scripts/delegate.rb) で [`$coderex-worker`](skills/coderex-worker/SKILL.md) を新しいタブに `--no-done` 付きで起動します。子は `register` で会話を登録し、判断待ちと最終結果を `report` で伝えます。終了した会話も `resume` で再開できます。
+
+委譲方法はユーザーの指定を優先します。Rex が使えない場合は親が状況を伝えます。組み込みサブエージェントへの自動切り替えは行いません。
 
 ビルド後、リポジトリのルートで次のスキルを登録します。委譲と日報の PR 集計に使うスクリプトには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
 
