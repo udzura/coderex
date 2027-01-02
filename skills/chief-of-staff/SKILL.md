@@ -54,9 +54,11 @@ if [ -f "$notes" ]; then cat "$notes"; fi
 BRIEF
 ```
 
-`repo` は確認した対象ディレクトリに設定する。ヘルパーは同名の稼働中タスクを確認し、`notify TASK --cwd DIR --first-turn UUID --no-done -- codex PROMPT` で子を起動する。依頼には `$coderex-worker`、担当 ID、coderex の絶対パス、初回の `register`、命名手順、判断待ちと最終結果の `report` が自動で入る。登録コマンドは追加しない。初回の子が自分の会話名を決め、監督が照合後に Rex の名前を反映する。改名を待たず、追加依頼・再開・タブの再作成では改名を繰り返さない。
+`repo` は確認した対象ディレクトリに設定する。ヘルパーは同名の稼働中タスクを確認し、`notify TASK --cwd DIR --first-turn UUID --no-done -- codex PROMPT` で子を起動する。依頼には `$coderex-worker`、担当 ID、coderex の絶対パス、初回の `register`、命名手順、節目の `status`、判断待ちと最終結果の `report` が自動で入る。登録コマンドは追加しない。初回の子が自分の会話名を決め、監督が照合後に Rex の名前を反映する。改名を待たず、追加依頼・再開・タブの再作成では改名を繰り返さない。
 
 返ったブロック ID を記録する。初回の `register` と `report` の `pending` は仮受理。監督はターン終了後に子の会話と Rex の再開記録を照合して登録し、報告があれば一度だけキューへ入れる。`ls --json` の `first_turn` が `waiting` または `sending` の間は追加依頼を控える。`registered` は登録のみ、`queued` は報告の投入成功。`failed` や `unknown` では子のタブと実際の成果を照合し、同じ依頼や報告を再送しない。
+
+`status` は親に通知しない。`ls --json` の `summary` と `summary_at`（Unix 秒）はブロックごとの最後の現況と記録時刻。`first_turn` が `waiting`・`sending` なら候補と明示し、`failed`・`unknown` の未確定文は表示しない。現況を指示・承認・完了の根拠や送信先の特定に使わない。
 
 通常のターン完了や正常終了も `ls --json` で確認できる。親はほかの仕事を進められる。完了までの依頼では、結果を検証してから完了とする。短い間隔での監視や定期的な催促は不要。
 
