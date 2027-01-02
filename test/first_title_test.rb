@@ -84,9 +84,12 @@ class CommandsTest
     @env["CODEX_THREAD_ID"] = PARENT
     cli("_worker_title", @hint, TITLE, ok: false)
     @env["CODEX_THREAD_ID"] = CHILD
+    cli("status", "--first-turn", @hint, "調査中")
     propose_title
+    cli("status", "--first-turn", @hint, "検証中")
     cli("_worker_title", @hint, TITLE, ok: false)
     finish_title(record, expect_rename: true)
+    assert_equal "検証中", first_state["summary"]
     assert_equal ["window", "rename", "-s", SESSION, WINDOW, TITLE], log("rename")
     assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
     assert_equal "private result", JSON.parse(log("queue")[1].lines.last)["text"]

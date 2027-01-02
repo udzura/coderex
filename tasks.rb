@@ -33,6 +33,15 @@ class Tasks
     job
   end
 
+  def self.summary_text(text)
+    text = text.dup.force_encoding("UTF-8")
+    unless text.valid_encoding? && text.size <= 100 &&
+           !text.match?(/[\p{C}\p{Zl}\p{Zp}]/) && text.match?(/[^\p{Zs}\p{M}]/)
+      raise "status requires one printable UTF-8 line of 1..100 characters"
+    end
+    text
+  end
+
   def save(block, fields, create, send_delta = 0, expected = nil)
     file = path(block)
     # The launcher can return after the child has already completed.
@@ -61,6 +70,22 @@ class Tasks
       end
       fields.each { |key, value| job[key] = value } unless create
       job["updated_at"] = Time.now.to_i
+      if fields.key?("summary")
+        # Only the supervisor can record a provisional line for its own launch.
+        provisional = job["first_turn"] == "waiting" && job["child_thread"].nil? &&
+                      job["supervisor_pid"] == Process.pid
+        confirmed = job["child_thread"] && [nil, "registered", "queued"].include?(job["first_turn"]) &&
+                    active_route?(job, job["child_thread"])
+        unless expected && job.key?("exit_code") && job.key?("child_thread") && (provisional || confirmed)
+          raise "worker not confirmed"
+        end
+        Process.getpgid(job["codex_pid"])
+        job["summary_at"] = job["updated_at"]
+      end
+      if fields["first_turn"] == "failed"
+        job.delete("summary")
+        job.delete("summary_at")
+      end
       tmp = file + ".#{Process.pid}.tmp"
       File.open(tmp, "w", 0600) { |io| io.write(JSON.generate(job)) }
       File.rename(tmp, file)
@@ -304,6 +329,10 @@ class Tasks
       unless live
         job["first_turn"] = "failed" if job["first_turn"] == "waiting"
         job["first_turn"] = "unknown" if job["first_turn"] == "sending"
+      end
+      if %w[failed unknown].include?(job["first_turn"])
+        job.delete("summary")
+        job.delete("summary_at")
       end
       job["state"] = "closed" if !live && job["exit_code"].nil?
     end

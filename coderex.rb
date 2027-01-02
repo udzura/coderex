@@ -7,6 +7,7 @@ USAGE = <<~HELP
          coderex ls [--json]
          coderex send TASK|BLOCK TEXT|-
          coderex register [--first-turn UUID]
+         coderex status [--first-turn UUID] TEXT
          coderex report [--first-turn UUID] TEXT|-
          coderex resume TASK|BLOCK [--no-done]
 HELP
@@ -114,6 +115,13 @@ class Reporter
     @tasks.save(@block, { "first_turn" => "failed" }, false, 0, @identity)
   rescue StandardError
     # Do not overwrite a replaced task record.
+  end
+
+  def receive_first
+    @first.receive do |summary|
+      raise "inactive launch" unless @tasks.supervised?(@launch) && !exited?(@codex_pid)
+      @tasks.save(@block, { "summary" => summary }, false, 0, @identity)
+    end
   end
 
   # An event is a wakeup, not proof. Reconcile both snapshots even if the
@@ -341,7 +349,7 @@ def follow(pid, stream, reporter)
       return reporter.exit_status
     end
     if reporter.first
-      reporter.first.receive if ready && ready[0].include?(reporter.first.server)
+      reporter.receive_first if ready && ready[0].include?(reporter.first.server)
       reporter.check_first
     end
   end
@@ -384,11 +392,11 @@ def main(args)
     puts USAGE
     return
   end
-  abort USAGE unless %w[notify ls send register report resume _child _worker_identity _worker_title].include?(mode)
+  abort USAGE unless %w[notify ls send register status report resume _child _worker_identity _worker_title].include?(mode)
   tasks = Tasks.new
   if mode == "_worker_title"
     abort USAGE unless args.size == 2
-    return FirstTurn.submit(tasks, args[0], ENV["CODEX_THREAD_ID"].to_s, args[1], true)
+    return FirstTurn.submit(tasks, args[0], ENV["CODEX_THREAD_ID"].to_s, args[1], "T")
   end
   if mode == "_worker_identity"
     abort USAGE unless args.empty?
@@ -400,6 +408,16 @@ def main(args)
   end
   block = ENV["REX_BLOCK"].to_s
   abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
+  if mode == "status"
+    first = args.first == "--first-turn"
+    abort USAGE unless args.size == (first ? 3 : 1)
+    thread = ENV["CODEX_THREAD_ID"].to_s
+    abort "not a Codex worker" if ENV["CODEREX_COMMAND_LAUNCH"] == "#{block}/#{thread}"
+    summary = Tasks.summary_text(args.last)
+    return FirstTurn.submit(tasks, args[1], thread, summary, "S") if first
+    job = tasks.reporting_job(thread, nil, true)
+    return tasks.save(job["block_id"], { "summary" => summary }, false, 0, tasks.launch_identity(job))
+  end
   if %w[register report].include?(mode) && args.first == "--first-turn" && args.size > 1
     args.shift
     hint = args.shift
