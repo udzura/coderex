@@ -260,8 +260,14 @@ def main(args)
     puts USAGE
     return
   end
-  abort USAGE unless %w[notify ls send register report resume _child].include?(mode)
+  abort USAGE unless %w[notify ls send register report resume _child _worker_identity].include?(mode)
   tasks = Tasks.new
+  if mode == "_worker_identity"
+    abort USAGE unless args.empty?
+    job = tasks.reporting_job(ENV["CODEX_THREAD_ID"].to_s)
+    puts JSON.generate({ "task" => job["task"], "session_id" => job["session_id"], "block_id" => job["block_id"] })
+    return
+  end
   block = ENV["REX_BLOCK"].to_s
   abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
   if mode == "register"
