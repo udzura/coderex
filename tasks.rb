@@ -74,12 +74,14 @@ class Tasks
     if program == "codex" && command[1] == "resume" && UUID.match?(command[2].to_s)
       child = command[2]
     end
-    save(block, {
+    fields = {
       "block_id" => block, "session_id" => session, "parent_thread" => parent,
       "task" => task, "cwd" => cwd, "program" => program, "child_thread" => child,
       "notify_done" => notify_done,
       "state" => "starting", "kind" => nil, "progress" => nil, "exit_code" => nil
-    }, true)
+    }
+    fields["from_resume"] = true if child
+    save(block, fields, true)
   end
 
   # True when this transition starts a turn requested by the parent.
@@ -87,8 +89,8 @@ class Tasks
     save(block, fields, false)
   end
 
-  def adjust_sends(block, id, delta)
-    save(block, { "child_thread" => id }, false, delta)
+  def adjust_sends(block, id, delta, expected = nil)
+    save(block, { "child_thread" => id }, false, delta, expected)
   end
 
   def block_ids
@@ -114,24 +116,58 @@ class Tasks
     File.join(@dir, "threads", thread)
   end
 
-  def launch_identity(job)
-    [@dir, job["block_id"], job["session_id"], job["parent_thread"], job["task"],
-     job["child_thread"], job["supervisor_pid"], job["codex_pid"]]
+  def launch_identity(job, thread = nil)
+    [@dir, job["block_id"], job["session_id"], job["parent_thread"], job["task"], job["cwd"],
+     thread || job["child_thread"], job["supervisor_pid"], job["codex_pid"]]
   end
 
-  def publish(job, thread)
+  def bind_thread(job, thread, wrapped)
+    fields = { "child_thread" => thread }
+    fields["wrapped"] = true if wrapped
+    save(job["block_id"], fields, false, 0, launch_identity(job))
+    fields.each { |key, value| job[key] = value }
+  end
+
+  def publish(job, spawned_pid)
     block = job["block_id"]
-    unless job["child_thread"]
-      save(block, { "child_thread" => thread }, false, 0, launch_identity(job))
-      job["child_thread"] = thread
-    end
+    record = selected_resume_record(block)
+    return unless record
+    thread = resume_id(job, record, spawned_pid)
+    return unless supervised?(job)
+    # A fresh wrapped launch needs the worker's own CODEX_THREAD_ID before
+    # the record can become a send or resume target. A resume already has it.
+    wrapped = !record["trusted"]
+    pending = wrapped && !job["child_thread"]
+    bind_thread(job, thread, wrapped) if !pending && (wrapped || !job["child_thread"])
     dir = route_dir(thread)
     FileUtils.mkdir_p(dir, mode: 0700)
     file = File.join(dir, block)
     tmp = file + ".tmp"
-    File.open(tmp, "w", 0600) { |io| io.write(JSON.generate(launch_identity(job))) }
+    # A copied hint or an abandoned file cannot stand in for this supervisor.
+    lock = File.open(tmp, "w", 0600)
+    raise "cannot lock worker registration" unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+    lock.write(JSON.generate([launch_identity(job, thread), pending]))
+    lock.flush
     File.rename(tmp, file)
-    file
+    [file, lock]
+  rescue StandardError
+    lock.close if lock
+    raise
+  end
+
+  def matching_route?(job, thread, unlocked)
+    file = File.join(route_dir(thread), job["block_id"])
+    File.open(file, "r") do |io|
+      # Readers take only shared locks, so they cannot vouch for each other.
+      next false unless !!io.flock(File::LOCK_SH | File::LOCK_NB) == unlocked
+      identity, pending = JSON.parse(io.read)
+      identity == launch_identity(job, thread) && job.key?("child_thread") &&
+        (job["child_thread"] == thread || (pending == true && !job["wrapped"] && job["child_thread"].nil?))
+    end
+  end
+
+  def active_route?(job, thread)
+    matching_route?(job, thread, false)
   end
 
   def route_blocks(dir)
@@ -139,7 +175,20 @@ class Tasks
     Dir.children(dir).select { |name| name.start_with?("block:") && !name.end_with?(".tmp") }.sort
   end
 
-  def reporting_job(thread)
+  # A crashed supervisor can leave both an open terminal and a hint behind.
+  # Exclude it only on ESRCH and a matching, unlocked launch record. A reused
+  # PID or any uncertainty must still count towards ambiguity.
+  def abandoned_route?(job, thread)
+    pid = job["supervisor_pid"]
+    return false unless pid.is_a?(Integer) && pid > 0
+    return false unless matching_route?(job, thread, true)
+    Process.getpgid(pid)
+    false
+  rescue Errno::ESRCH
+    true
+  end
+
+  def reporting_job(thread, require_bound = false)
     dir = route_dir(thread)
     # The first command may precede the resume event or initial snapshot.
     # A previous supervisor may have died without removing its hint.
@@ -151,29 +200,71 @@ class Tasks
       next if current == hints
       hints = current
       live = block_ids
-      blocks = hints.select { |block| live.include?(block) && lookup(block)["exit_code"].nil? }
+      blocks = hints.select do |block|
+        next false unless live.include?(block)
+        candidate = lookup(block)
+        candidate["exit_code"].nil? && !abandoned_route?(candidate, thread)
+      end
       break unless blocks.empty?
     end
     abort "no verified worker for this thread in this state directory" if blocks.empty?
     abort "expected one live worker for this thread" unless blocks.size == 1
     block = blocks.first
-    hint = JSON.parse(File.read(File.join(dir, block)))
     job = lookup(block)
-    unless job["program"] == "codex" && job["child_thread"] == thread && job.key?("exit_code") &&
+    raise "worker not confirmed" if require_bound && job["child_thread"] != thread
+    unless job["program"] == "codex" && job.key?("exit_code") &&
            UUID.match?(job["parent_thread"]) && job["parent_thread"] != thread &&
            job["supervisor_pid"].is_a?(Integer) && job["supervisor_pid"] > 0 &&
            job["codex_pid"].is_a?(Integer) && job["codex_pid"] > 0 &&
-           hint == launch_identity(job) && job["exit_code"].nil?
+           job["exit_code"].nil? && active_route?(job, thread)
       abort "worker registration changed"
     end
-    abort "cannot verify current Codex thread" unless resume_id(job) == thread && supervised?(job)
+    record = selected_resume_record(block)
+    abort "cannot verify current Codex thread" unless record && resume_id(job, record) == thread && supervised?(job)
     # Rex calls may have raced an exit or a second launch.
     current = lookup(block)
     unless current.key?("exit_code") && current["exit_code"].nil? && current["program"] == "codex" &&
-           hint == launch_identity(current) && route_blocks(dir) == hints
+           launch_identity(job) == launch_identity(current) && route_blocks(dir) == hints && active_route?(current, thread)
       abort "worker changed during verification"
     end
+    bind_thread(current, thread, true) unless current["child_thread"]
     current
+  end
+
+  # Rex may refuse to restore Codex without its wrapper. We never restore
+  # that command. Only our own direct child can supply a conversation UUID.
+  def wrapped_child?(job, record, spawned_pid)
+    return false if record.key?("trusted") || record["untrusted_reason"] != "wrapped"
+    # Rex 1.0.1 omits source on a program report. Never use detected records.
+    return false if record.key?("source") || record.dig("owner", "name") != "codex"
+    return false if record.key?("reported_command") && record["reported_command"] != record["command"]
+    cwd = record["cwd"]
+    return false unless cwd.is_a?(String) && cwd.start_with?("/") && job["cwd"].start_with?("/")
+    cwd = File.realpath(cwd)
+    return false unless cwd == File.realpath(job["cwd"])
+    supervisor = job["supervisor_pid"]
+    pid = job["codex_pid"]
+    return false unless supervisor.is_a?(Integer) && supervisor > 0 && pid.is_a?(Integer)
+    return false unless pid == record.dig("owner", "pid") && pid != supervisor
+    return false unless job["program"] == "codex" && job.key?("exit_code") && job["exit_code"].nil?
+    return false unless UUID.match?(job["parent_thread"])
+    if spawned_pid
+      return false unless supervisor == Process.pid && pid == spawned_pid && cwd == File.realpath(Dir.pwd)
+    end
+    group = Process.getpgid(supervisor)
+    group > 0 && Process.getpgid(pid) == group
+  end
+
+  def resume_id(job, record, spawned_pid = nil)
+    id = record["command"][2]
+    raise "Codex thread changed" if job["child_thread"] && job["child_thread"] != id
+    raise "cannot target parent thread" if job["parent_thread"] == id
+    if job["codex_pid"] && record.dig("owner", "pid") != job["codex_pid"]
+      raise "wrong Codex resume owner"
+    end
+    trusted = record["trusted"] == true && !record["untrusted_reason"]
+    raise "unverified Codex resume record" unless trusted || wrapped_child?(job, record, spawned_pid)
+    id
   end
 
   def list(parent)
@@ -213,37 +304,29 @@ end
 
 # Absence permits send to use an already known ID. A contradictory or
 # unverifiable selection must never silently fall back to a saved ID.
-def resume_id(job)
+def selected_resume_record(block)
   begin
-    result = rex_json(["block", "call", "-b", job["block_id"], "program_resume_records"])
+    result = rex_json(["block", "call", "-b", block, "program_resume_records"])
   rescue RuntimeError
     # Older versions of Rex have no such method.
     return nil
   end
   records = result.fetch("records", [])
   raise "invalid Rex resume records" unless records.is_a?(Array)
+  return nil if records.empty?
   choices = records.select { |r| r["chosen"] }
-  return nil if choices.empty?
   raise "ambiguous Rex resume records" unless choices.size == 1
   record = choices.first
-  unless record["chosen"] == true && record["trusted"] == true && !record["untrusted_reason"] &&
-         record["program"] == "codex"
-    raise "untrusted Codex resume record"
-  end
+  raise "invalid Codex selection" unless record["chosen"] == true && record["program"] == "codex"
   owner = record.dig("owner", "pid")
-  unless owner.is_a?(Integer) && owner > 0 && (!job["codex_pid"] || owner == job["codex_pid"])
-    raise "wrong Codex resume owner"
-  end
+  raise "invalid Codex resume owner" unless owner.is_a?(Integer) && owner > 0
   command = record["command"]
   unless command.is_a?(Array) && command.size == 3 && command[0].is_a?(String) &&
          File.basename(command[0]) == "codex" && command[1] == "resume" &&
          command[2].is_a?(String) && UUID.match?(command[2])
     raise "invalid Codex resume command"
   end
-  id = command[2]
-  raise "Codex thread changed" if job["child_thread"] && job["child_thread"] != id
-  raise "cannot target parent thread" if job["parent_thread"] == id
-  id
+  record
 end
 
 def print_tasks(jobs, json)
@@ -301,13 +384,18 @@ def send_task(tasks, job, text)
   process = rex_json(["block", "call", "-b", block, "process"])
   foreground = process["foreground"]
   abort "child process is not active" unless foreground && %w[codex coderex].include?(foreground["name"])
-  id = resume_id(job)
-  id ||= job["child_thread"]
+  record = selected_resume_record(block)
+  id = record ? tasks.resume_id(job, record) : job["child_thread"]
+  if job["wrapped"] || (record && !record["trusted"])
+    unless record && id == job["child_thread"] && tasks.active_route?(job, id) && tasks.supervised?(job)
+      abort "wrapped Codex worker has not confirmed its registration"
+    end
+  end
   abort "unknown child thread (check the worker's Rex resume record)" unless id
   abort "cannot send to parent" if id == job["parent_thread"]
   # Arm before enqueueing so even a fast reply can wake the parent.
   delta = job.fetch("notify_done", true) ? 1 : 0
-  tasks.adjust_sends(block, id, delta)
+  tasks.adjust_sends(block, id, delta, tasks.launch_identity(job))
   return if deliver(id, text)
   tasks.adjust_sends(block, id, -1) if delta > 0
   abort "codex queue failed"

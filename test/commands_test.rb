@@ -39,6 +39,10 @@ class CommandsTest < Minitest::Test
         "events "*) exec /bin/sleep 60 ;;
         "block ls") test "$*" = "block ls -A -q --short=false" || exit 53; echo "$BLOCKS" ;;
         "block call")
+          if test "$5" = program_status && test -e "$HOME/$4.stop" && test -e "$HOME/pause-exit"; then
+            : > "$HOME/reaped"
+            while test -e "$HOME/pause-exit"; do /bin/sleep 0.02; done
+          fi
           if test "$5" = process && test -n "$EXIT_DURING_CHECK"; then
             /bin/cp "$EXIT_DURING_CHECK" "$CODEREX_STATE_DIR/$4.json"
           fi
@@ -115,7 +119,7 @@ class CommandsTest < Minitest::Test
 
   # Run the real supervisor with an isolated terminal process. The test
   # client keeps its daemon's original REX_BLOCK, just as a tool call would.
-  def start_worker(block = BLOCK, parent: PARENT, thread: CHILD, command: ["codex"], ready: true)
+  def start_worker(block = BLOCK, parent: PARENT, thread: CHILD, command: ["codex"], ready: true, wrapped: false)
     reply(block, "program_resume_records", records: [])
     @workers[block] = Process.spawn(@env.merge("REX_BLOCK" => block), TOOL,
       "_child", SESSION, parent, "review", "--no-done", "--", *command,
@@ -125,6 +129,10 @@ class CommandsTest < Minitest::Test
     owner = JSON.parse(File.read(file)).fetch("foreground")
     record = { program: "codex", chosen: true, trusted: true, owner: owner,
                command: ["codex", "resume", thread] }
+    if wrapped
+      # Rex 1.0.1 omits trusted for a Codex running under coderex.
+      record = record.except(:trusted).merge(untrusted_reason: "wrapped", cwd: @cwd)
+    end
     reply(block, "program_resume_records", records: [record]) if ready
     record
   end
@@ -394,6 +402,124 @@ class CommandsTest < Minitest::Test
     assert_equal 0, JSON.parse(File.read(job_path(BLOCK)))["exit_code"]
   end
 
+  def test_wrapped_codex_registers_and_reports_after_launch_and_resume
+    start_worker(wrapped: true, command: ["codex", "private request"])
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    assert_empty log("queue")
+    cli("report", "first")
+    @env["CODEX_THREAD_ID"] = PARENT
+    cli("send", BLOCK, "follow up")
+    stop_worker(BLOCK)
+    @env["NEW_BLOCK"] = OTHER
+    cli("resume", BLOCK)
+    args = log("run")
+    command = args.drop(args.rindex("--") + 1)
+    assert_equal ["codex", "resume", CHILD], command
+    start_worker(OTHER, wrapped: true, command: command)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    cli("report", "resumed")
+    queue = log("queue")
+    assert_equal [PARENT, CHILD, PARENT], queue.each_slice(2).map(&:first)
+    assert_equal "follow up", queue[3]
+    assert_equal [BLOCK, "first"], JSON.parse(queue[1].lines.last).values_at("block_id", "text")
+    assert_equal [OTHER, "resumed"], JSON.parse(queue[5].lines.last).values_at("block_id", "text")
+    state_snapshot.each_value { |raw, _| refute_match(/private request|follow up|resumed/, raw) }
+  end
+
+  def test_wrapped_launch_needs_confirmation_from_the_selected_conversation
+    start_worker(wrapped: true)
+    Timeout.timeout(5) { sleep 0.02 until JSON.parse(File.read(job_path(BLOCK)))["state"] == "working" }
+    before = state_snapshot
+    assert_nil JSON.parse(File.read(job_path(BLOCK)))["child_thread"]
+    cli("send", BLOCK, "premature", ok: false)
+    @env["CODEX_THREAD_ID"] = "77777777-7777-7777-8777-777777777777"
+    reject_worker
+    assert_equal before, state_snapshot
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("report", "verified without a prior register")
+    assert_equal CHILD, JSON.parse(File.read(job_path(BLOCK)))["child_thread"]
+    assert_equal PARENT, log("queue").first
+  end
+
+  def test_an_unlocked_copy_is_not_proof_of_a_wrapped_launch
+    start_worker(wrapped: true)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    route = File.join(@env.fetch("CODEREX_STATE_DIR"), "threads", CHILD, BLOCK)
+    FileUtils.cp(route, route + ".copy")
+    File.rename(route + ".copy", route)
+    reject_worker
+    @env["CODEX_THREAD_ID"] = PARENT
+    cli("send", BLOCK, "must not queue", ok: false)
+    assert_empty log("queue")
+  end
+
+  def test_wrapped_record_after_child_reaped_but_before_supervisor_exit
+    start_worker(wrapped: true)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    pause = File.join(@dir, "pause-exit")
+    File.write(pause, "")
+    File.write(File.join(@dir, "#{BLOCK}.stop"), "")
+    begin
+      Timeout.timeout(5) { sleep 0.02 until File.exist?(File.join(@dir, "reaped")) }
+      job = JSON.parse(File.read(job_path(BLOCK)))
+      assert_nil job["exit_code"]
+      assert_raises(Errno::ESRCH) { Process.getpgid(job["codex_pid"]) }
+      reject_worker
+      @env["CODEX_THREAD_ID"] = PARENT
+      cli("send", BLOCK, "must not queue", ok: false)
+      assert_empty log("queue")
+    ensure
+      File.delete(pause)
+    end
+  end
+
+  def test_wrapped_resume_must_match_the_launched_conversation
+    start_worker(wrapped: true, command: ["codex", "resume", CHILD],
+                 thread: "77777777-7777-7777-8777-777777777777")
+    @env["CODEX_THREAD_ID"] = CHILD
+    Timeout.timeout(5) { sleep 0.02 until JSON.parse(File.read(job_path(BLOCK)))["state"] == "working" }
+    reject_worker
+    assert_equal CHILD, JSON.parse(File.read(job_path(BLOCK)))["child_thread"]
+  end
+
+  def test_wrapped_record_needs_live_owner_provenance_and_matching_directory
+    record = start_worker(wrapped: true)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    job = JSON.parse(File.read(job_path(BLOCK)))
+    assert_equal record[:owner]["pid"], job["codex_pid"]
+    refute_equal job["supervisor_pid"], job["codex_pid"]
+    [
+      [], [record.merge(trusted: false)], [record.merge(trusted: nil)], [record.merge(trusted: true)],
+      [record.merge(untrusted_reason: "no_rule")], [record.except(:untrusted_reason)],
+      [record.merge(source: "detected")], [record.merge(source: "unknown")],
+      [record.except(:owner)], [record.merge(owner: { name: "codex" })],
+      [record.merge(owner: { pid: job["codex_pid"] })],
+      [record.merge(owner: { name: "codex", pid: job["supervisor_pid"] })],
+      [record.merge(owner: { name: "codex", pid: Process.pid })],
+      [record.merge(owner: { name: "other", pid: job["codex_pid"] })],
+      [record.except(:cwd)], [record.merge(cwd: @dir)], [record.merge(cwd: ".")],
+      [record.except(:chosen)], [record.except(:command)], [record.except(:program)],
+      [record.merge(chosen: false)], [record, record],
+      [record.merge(reported_command: ["codex", "resume", PARENT])],
+      [record.merge(command: ["codex", "resume", CHILD, "--unexpected"])],
+      [record.merge(command: ["codex", "resume", PARENT])]
+    ].each do |records|
+      reply(BLOCK, "program_resume_records", records: records)
+      reject_worker
+      @env["CODEX_THREAD_ID"] = PARENT
+      before = state_snapshot
+      cli("send", BLOCK, "must not queue", ok: false)
+      assert_equal before, state_snapshot
+      @env["CODEX_THREAD_ID"] = CHILD
+      assert_empty log("queue")
+    end
+  end
+
   def test_two_live_launches_of_one_thread_are_ambiguous_even_with_an_exact_environment_block
     start_worker
     start_worker(OTHER, parent: "77777777-7777-7777-8777-777777777777")
@@ -404,6 +530,40 @@ class CommandsTest < Minitest::Test
       end
     end
     reject_worker
+  end
+
+  def test_resume_ignores_only_a_dead_supervisor_with_an_unlocked_hint
+    start_worker(wrapped: true)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    before = state_snapshot
+    stop_worker(BLOCK)
+    # Simulate a crash: the terminal remains open and no exit was recorded.
+    before.each { |file, (data, _)| File.binwrite(file, data) }
+    reply(BLOCK, "process", child: { pid: 1, name: "zsh" })
+    old = state_snapshot
+    @env.update("CODEX_THREAD_ID" => PARENT, "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK)
+    args = log("run")
+    command = args.drop(args.rindex("--") + 1)
+    assert_equal ["codex", "resume", CHILD], command
+    start_worker(OTHER, command: command, wrapped: true)
+    @env.update("CODEX_THREAD_ID" => CHILD, "REX_BLOCK" => BLOCK)
+    hint = File.join(@env["CODEREX_STATE_DIR"], "threads", CHILD, BLOCK)
+    # The supervisor publishes its route just before recording the first
+    # status. Let that independent write finish before comparing snapshots.
+    Timeout.timeout(5) do
+      sleep 0.02 until File.exist?(File.join(File.dirname(hint), OTHER)) &&
+                       JSON.parse(File.read(job_path(OTHER)))["state"] == "working"
+    end
+    File.open(hint) do |held|
+      held.flock(File::LOCK_EX)
+      reject_worker
+    end
+    cli("report", "resumed after crash")
+    assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
+    assert_equal OTHER, JSON.parse(log("queue").last.lines.last)["block_id"]
+    old.each { |file, data| assert_equal data, state_snapshot.fetch(file) }
   end
 
   def test_stale_launch_with_an_open_rex_block_cannot_reregister

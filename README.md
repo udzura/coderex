@@ -93,13 +93,18 @@ printf '%s\n' '確認した範囲はエラー処理です。' 'タイムアウ�
 - `TASK` は英数字で始まる64文字以内の識別子です。英数字のほかに `-`、`_`、`.` を使えます。同名の子が複数稼働している場合は `ls` に表示される完全な `block:…` を指定します。
 - `send` と `report` の本文は1引数または `-` で標準入力から渡します。空白のみの本文は送れません。上限は16 KiB です。
 - 親の識別には `CODEX_THREAD_ID` を使います。新しい親スレッドから別の親の子は操作できません。同じ親であれば `/compact` の後も `ls` で確認できます。
-- `send` は Rex の再開情報と保存済みの会話 ID を照合します。再開情報がまだない場合も、明示的な `codex resume UUID` などで ID が確定していれば送信できます。ID が不明な場合は送信と終了後の再開を拒否します。
+- `send` は Rex の再開情報と保存済みの会話 ID を照合します。明示的な `codex resume UUID` などで ID が確定していれば、再開情報がない場合も送信できます。ただし、以下の `wrapped` と確認済みの起動では毎回再開記録が必要です。ID が不明な場合は送信と終了後の再開を拒否します。
 
 ### 子の登録と報告
 
 Codex の共有 daemon を使うと、子のコマンドが親の `REX_BLOCK` を引き継ぐことがあります。監督プロセスは起動した Codex の PID と [Rex の再開記録](https://www.superlogical.com/rex/docs/features/session-restore)を照合し、会話 ID ごとに今回のブロックを記録します。`resume` でも新しいブロックで照合し直します。ID の手入力や環境変数の上書きは不要です。
 
-`register` と `report` は、子自身の `CODEX_THREAD_ID` に対応する稼働中の登録が一つだけあること、監督 PID が Rex の `process.child.pid` と一致することを確認します。`program_resume_records` で選択された記録は一つだけで、`chosen` と `trusted` がともに `true`、所有 PID が起動した Codex と一致し、`codex resume UUID` の会話が本人と一致する必要があります。
+`register` と `report` は、子自身の `CODEX_THREAD_ID` に対応する稼働中の登録が一つだけあること、監督 PID が Rex の `process.child.pid` と一致することを確認します。`program_resume_records` の `chosen: true` は一つに限り、所有 PID と `codex resume UUID` の会話 ID を照合します。再開記録からは UUID だけを取り出します。記録中のコマンドを実行することはありません。
+
+通常は `trusted: true` が必要です。Rex 1.0.1 では coderex が間に入ると、[再開時に監督プロセスを省略できないため](https://www.superlogical.com/rex/docs/customize/resume-rules)、`trusted` が省略され、`untrusted_reason` が `wrapped` になります。この場合に限り、次の条件で会話を確認します。
+
+- 自動検出の記録を除き、`owner.name` は `codex`、`owner.pid` は監督が直接起動した子の PID、作業ディレクトリは起動先と一致すること。監督と子は別の PID で同じプロセスグループに属し、監督が登録ファイルのロックを保持していること。
+- 新規起動では子自身が提示した会話 ID が一致してから、親の `send` や終了後の `resume` に使用します。再開時は起動引数の UUID とも照合します。`trusted: false` の明示、`no_rule` など別の理由、所有者の欠落や不一致があれば拒否します。
 
 初回は登録を約2秒まで待ちます。確認できない場合は配送せず、子のタブに結果を残してください。親は `ls --json` の対象ブロック、監督プロセスのバージョン、親子の状態ディレクトリ、Rex の再開記録を確認してください。旧版の監督プロセスは新しい登録情報を作りません。
 

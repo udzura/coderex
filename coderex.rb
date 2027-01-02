@@ -102,9 +102,10 @@ class Reporter
     warn "coderex notify: queue failed for #{@thread}: #{msg}"
   end
 
-  def started(pid)
+  def started(pid, args)
     return unless @program == "codex"
     @codex_pid = pid
+    @resume_thread = args[1] if args.first == "resume" && UUID.match?(args[1].to_s)
     @tasks.update(@block, { "codex_pid" => pid })
   end
 
@@ -115,9 +116,8 @@ class Reporter
     return unless job["supervisor_pid"] == Process.pid && job["codex_pid"] == @codex_pid &&
                   job["parent_thread"] == @thread && job["program"] == @program &&
                   job["task"] == @task && job["exit_code"].nil?
-    id = resume_id(job)
-    return unless id && @tasks.supervised?(job)
-    @route = @tasks.publish(job, id)
+    return if @resume_thread && job["child_thread"] != @resume_thread
+    @route = @tasks.publish(job, @codex_pid)
   rescue StandardError
     # Some Rex versions do not expose resume records for wrapped programs.
   end
@@ -182,7 +182,10 @@ class Reporter
     failed = code != 0 || @state == "error" || @last == "error"
     state = failed ? "error" : "done"
     @tasks.update(@block, { "state" => state, "exit_code" => code, "kind" => nil, "progress" => nil })
-    File.delete(@route) if @route && File.file?(@route)
+    if @route
+      @route[1].close
+      File.delete(@route[0]) if File.file?(@route[0])
+    end
     return if @last == "error" || (@last == "done" && code == 0)
     notify(state, " exit=#{code}")
   end
@@ -235,7 +238,7 @@ def supervise(session, reporter, command)
   else
     pid = Process.spawn([program, program], *command)
   end
-  reporter.started(pid)
+  reporter.started(pid, command)
   # Ctrl-C belongs to the foreground command. Still reap it and report its status.
   trap("INT") {}
   status = follow(pid, stream, reporter)
@@ -264,7 +267,9 @@ def main(args)
   tasks = Tasks.new
   if mode == "_worker_identity"
     abort USAGE unless args.empty?
-    job = tasks.reporting_job(ENV["CODEX_THREAD_ID"].to_s)
+    job = tasks.reporting_job(ENV["CODEX_THREAD_ID"].to_s, true)
+    # The synchronous title helper is only for classic fresh launches.
+    abort "no direct worker title for this launch" if job["from_resume"]
     puts JSON.generate({ "task" => job["task"], "session_id" => job["session_id"], "block_id" => job["block_id"] })
     return
   end
