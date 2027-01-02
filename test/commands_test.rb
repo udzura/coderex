@@ -6,6 +6,7 @@ require "minitest/autorun"
 require "open3"
 require "rbconfig"
 require "shellwords"
+require "socket"
 require "tmpdir"
 require "timeout"
 
@@ -163,6 +164,238 @@ class CommandsTest < Minitest::Test
     out
   end
 
+  # Use delegate's literal _child argv. The client still sees the daemon's
+  # unrelated block, and no timer or event makes a resume record early.
+  def first_worker
+    delegate(TOOL, "first private prompt")
+    run = log("run")
+    @hint = run.fetch(run.index("--first-turn") + 1)
+    reply(BLOCK, "program_resume_records", records: [])
+    @workers[BLOCK] = Process.spawn(@env.merge("REX_BLOCK" => BLOCK), *run.drop(run.index("--") + 1),
+      chdir: @cwd, unsetenv_others: true, err: File.join(@dir, "#{BLOCK}.err"))
+    file = File.join(@dir, "#{BLOCK}.process")
+    Timeout.timeout(5) { sleep 0.01 until File.size?(file) }
+    @env["CODEX_THREAD_ID"] = CHILD
+    { program: "codex", chosen: true, owner: JSON.parse(File.read(file)).fetch("foreground"),
+      command: ["codex", "resume", CHILD], cwd: @cwd, untrusted_reason: "wrapped" }
+  end
+
+  def first_state
+    JSON.parse(File.read(job_path(BLOCK)))
+  end
+
+  def first_socket
+    File.join(@env["CODEREX_STATE_DIR"], "first-#{@hint}.sock")
+  end
+
+  def first_done(*records)
+    reply(BLOCK, "program_status", records: [{ state: "done" }])
+    reply(BLOCK, "program_resume_records", records: records)
+  end
+
+  def await_first(state)
+    Timeout.timeout(6) { sleep 0.02 until first_state["first_turn"] == state }
+    refute File.exist?(first_socket)
+  end
+
+  def defer_first(text = "first private report")
+    record = first_worker
+    assert_includes cli("register", "--first-turn", @hint), "pending"
+    assert_includes cli("report", "--first-turn", @hint, "-", stdin: text), "pending"
+    record
+  end
+
+  def test_first_turn_reconciles_missed_events_and_queues_one_full_message
+    text = "あ" * 5461 + "!"
+    record = defer_first(text)
+    assert_equal 0o600, File.stat(first_socket).mode & 0o777
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+    cli("report", "--first-turn", @hint, "duplicate", ok: false)
+    @env["CODEX_THREAD_ID"] = PARENT
+    cli("send", BLOCK, "too soon", ok: false)
+    first_done
+    Timeout.timeout(5) { sleep 0.02 until first_state["state"] == "done" }
+    assert_empty log("queue")
+    assert_nil first_state["child_thread"]
+    first_done(record)
+    await_first("queued")
+    assert_equal [CHILD, true, false], first_state.values_at("child_thread", "wrapped", "notify_done")
+    cli("send", BLOCK, "next turn")
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("report", "--first-turn", @hint, "old launch", ok: false)
+    cli("report", "second reply")
+    stop_worker(BLOCK)
+    assert_equal [PARENT, CHILD, PARENT], log("queue").each_slice(2).map(&:first)
+    assert_equal [BLOCK, text], JSON.parse(log("queue")[1].lines.last).values_at("block_id", "text")
+    assert_equal "second reply", JSON.parse(log("queue").last.lines.last).fetch("text")
+    state_snapshot.each_value { |raw, _| refute_match(/first private prompt|ああ|second reply/, raw.force_encoding("UTF-8")) }
+    assert_empty Dir.glob(File.join(@env["CODEREX_STATE_DIR"], "threads", CHILD, "*"))
+  end
+
+  def test_first_turn_register_only_and_event_stream_eof
+    rex = File.join(@dir, "rex")
+    File.write(rex, File.read(rex).sub("exec /bin/sleep 60", "exit 0"))
+    record = first_worker
+    cli("report", "--first-turn", @hint, "before register", ok: false)
+    cli("register", "--first-turn", @hint)
+    first_done(record)
+    await_first("registered")
+    assert_equal CHILD, first_state["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_rejects_foreign_clients_partial_and_oversized_frames
+    record = first_worker
+    @env["CODEX_THREAD_ID"] = PARENT
+    cli("register", "--first-turn", @hint, ok: false)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register", "--first-turn", PARENT, ok: false)
+    dir = @env["CODEREX_STATE_DIR"]
+    @env["CODEREX_STATE_DIR"] = @dir
+    cli("register", "--first-turn", @hint, ok: false)
+    @env["CODEREX_STATE_DIR"] = dir
+    # A connected writer that doesn't finish a frame must not block the child.
+    socket = Dir.chdir(dir) { UNIXSocket.new(File.basename(first_socket)) }
+    socket.write(CHILD + "partial")
+    Timeout.timeout(4) { cli("register", "--first-turn", @hint) }
+    socket.close
+    @env["CODEX_THREAD_ID"] = "77777777-7777-7777-8777-777777777777"
+    cli("register", "--first-turn", @hint, ok: false)
+    cli("report", "--first-turn", @hint, "foreign", ok: false)
+    @env["CODEX_THREAD_ID"] = CHILD
+    ["", " ", "x\0y", "x" * 16385].each do |text|
+      cli("report", "--first-turn", @hint, "-", stdin: text, ok: false)
+    end
+    cli("report", "--first-turn", @hint, "one")
+    first_done(record)
+    await_first("queued")
+    assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
+    assert_equal "one", JSON.parse(log("queue").last.lines.last)["text"]
+  end
+
+  def test_first_turn_fails_closed_on_ambiguous_selection_even_if_corrected
+    record = defer_first
+    first_done(record, record)
+    await_first("failed")
+    first_done(record)
+    stop_worker(BLOCK)
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_rejects_another_conversation
+    record = defer_first
+    first_done(record.merge(command: ["codex", "resume", "77777777-7777-7777-8777-777777777777"]))
+    await_first("failed")
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_does_not_bind_another_live_launch
+    record = defer_first
+    start_worker(OTHER, wrapped: true)
+    other = File.join(@env["CODEREX_STATE_DIR"], "threads", CHILD, OTHER)
+    Timeout.timeout(4) { sleep 0.02 until File.size?(other) }
+    first_done(record)
+    await_first("failed")
+    assert_nil first_state["child_thread"]
+    assert_nil JSON.parse(File.read(job_path(OTHER)))["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_cannot_be_overtaken_by_synchronous_registration_or_send
+    record = defer_first.except(:untrusted_reason).merge(trusted: true)
+    reply(BLOCK, "program_resume_records", records: [record])
+    route = File.join(@env["CODEREX_STATE_DIR"], "threads", CHILD, BLOCK)
+    Timeout.timeout(5) { sleep 0.02 until File.size?(route) }
+    cli("register", ok: false)
+    cli("report", "synchronous duplicate", ok: false)
+    @env["CODEX_THREAD_ID"] = PARENT
+    cli("send", BLOCK, "premature", ok: false)
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+    first_done(record)
+    await_first("queued")
+    assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
+  end
+
+  def test_first_turn_abandons_report_on_exit
+    record = defer_first
+    stop_worker(BLOCK)
+    first_done(record)
+    await_first("failed")
+    assert_nil first_state["child_thread"]
+    cli("report", "--first-turn", @hint, "stale", ok: false)
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_processes_split_and_duplicate_rex_events
+    rex = File.join(@dir, "rex")
+    stream = <<~'SH'
+      printf '{"payload":'
+      while ! test -f "$HOME/event"; do /bin/sleep 0.02; done
+      /bin/cat "$HOME/event"
+      exec /bin/sleep 60
+    SH
+    File.write(rex, File.read(rex).sub("exec /bin/sleep 60", stream.strip))
+    record = defer_first
+    first_done(record)
+    payload = { block_id: BLOCK, name: "program_resume_changed", payload: { reason: "report" } }
+    line = JSON.generate(payload: { event: { type: "block_event", payload: payload } })
+    File.write(File.join(@dir, "event"), line.delete_prefix('{"payload":') + "\n" + line + "\n")
+    await_first("queued")
+    stop_worker(BLOCK)
+    assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
+  end
+
+  def test_first_turn_rejects_explicit_distrust
+    record = defer_first
+    first_done(record.merge(trusted: false))
+    await_first("failed")
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_checks_launch_again_after_rex_calls
+    @env["EXIT_DURING_CHECK"] = File.join(@dir, "replacement")
+    record = defer_first
+    replaced = first_state.merge("parent_thread" => "77777777-7777-7777-8777-777777777777")
+    File.write(@env["EXIT_DURING_CHECK"], JSON.generate(replaced))
+    first_done(record)
+    Timeout.timeout(5) { sleep 0.02 while File.exist?(first_socket) }
+    stop_worker(BLOCK)
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_reaps_child_while_verifying
+    rex = File.join(@dir, "rex")
+    hook = <<~'SH'
+      if test "$5" = process; then
+        : > "$HOME/$4.stop"
+        /bin/sleep 0.2
+      fi
+    SH
+    File.write(rex, File.read(rex).sub('"block call")', '"block call")' + "\n" + hook))
+    record = defer_first
+    first_done(record)
+    await_first("failed")
+    stop_worker(BLOCK)
+    assert_nil first_state["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_first_turn_does_not_retry_queue_failure
+    record = defer_first
+    stub("codex", "echo attempt >> \"$HOME/attempts\"\nexit 1")
+    first_done(record)
+    await_first("failed")
+    stop_worker(BLOCK)
+    assert_equal ["attempt"], File.readlines(File.join(@dir, "attempts"), chomp: true)
+    assert_empty log("queue")
+  end
+
   def test_chief_delegates_one_literal_worker_prompt
     tool = File.join(@dir, "bin with spaces", "coderex")
     Dir.mkdir(File.dirname(tool))
@@ -171,12 +404,14 @@ class CommandsTest < Minitest::Test
     assert_equal BLOCK, delegate(tool, brief).strip
     args = log("run")
     assert_equal @cwd, args.fetch(args.index("--cwd") + 1)
-    assert_equal ["review", "--no-done", "--", "codex"], args.last(5).first(4)
+    hint = args.fetch(args.index("--first-turn") + 1)
+    assert_equal ["review", "--first-turn", hint, "--no-done", "--", "codex"], args.last(7).first(6)
     refute JSON.parse(cli("ls", "--json")).first.fetch("notify_done")
     prompt = args.last
     assert_includes prompt, "$coderex-worker"
     assert_includes prompt, brief
-    assert_equal [tool, "register"], Shellwords.split(prompt.lines.find { |l| l.end_with?(" register\n") })
+    assert_equal [tool, "register", "--first-turn", hint], Shellwords.split(prompt.lines.grep(/ register --/).fetch(0))
+    assert_equal [tool, "report", "--first-turn", hint, "-"], Shellwords.split(prompt.lines.grep(/ report --/).fetch(0))
     refute_includes prompt, "report '開始'"
     refute File.exist?(File.join(@dir, "unexpected"))
     delegate(tool, "same assignment", ok: false)
