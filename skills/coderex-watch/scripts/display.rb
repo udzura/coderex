@@ -120,6 +120,23 @@ class WatchDisplay
     width >= 2 ? split_cells(line, width - 2).first + "…" : ""
   end
 
+  def wrap_summary(text, available, room)
+    first, rest = split_cells(text, available)
+    second = clip(rest, room)
+    left = first[/[A-Za-z0-9]+\z/]
+    right = rest[/\A[A-Za-z0-9]+/]
+    # Keep long identifiers on the normal wrap path to avoid large gaps.
+    if left && right && left.size + right.size <= 12
+      joined = left + rest
+      moved = clip(joined, room)
+      # Never introduce truncation or move a token that would itself be clipped.
+      if moved == joined || (second != rest && moved.start_with?(left + right))
+        return [first.delete_suffix(left), moved]
+      end
+    end
+    [first, second]
+  end
+
   def milestone(job, now)
     text, at = job.values_at("summary", "summary_at")
     return unless text.is_a?(String) && text.valid_encoding? && text.size.between?(1, 100)
@@ -234,9 +251,9 @@ class WatchDisplay
     available = @width - cells(prefix)
     return [paint(clip(prefix + body), label, state)] if !text || room < 2 || available.negative?
 
-    first, rest = split_cells(body, available)
+    first, second = wrap_summary(body, available, room)
     entry = [paint(prefix + first, label, state)]
-    entry << " " * indent + clip(rest, room) unless rest.empty?
+    entry << " " * indent + second unless second.empty?
     entry
   end
 end
