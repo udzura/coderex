@@ -348,7 +348,7 @@ class WatchTest < Minitest::Test
       small = read_frame(master)
       assert_includes small, first[/\d\d:\d\d:\d\d/]
       assert_includes small, "担当 状態"
-      assert_includes small, "確認中の項…"
+      assert_match(/確認中の項目\r?\n {19}は全部で五つ/, small)
       refute_match(/\e\[[\d;]*m/, small)
       assert_equal 1, log("calls").size
 
@@ -373,13 +373,47 @@ class WatchTest < Minitest::Test
     end
   end
 
-  def test_split_terminal_fits_eleven_jobs_and_clips_whole_graphemes
+  def test_only_long_milestones_wrap_and_only_overflowing_second_lines_are_clipped
+    first = "Aか\u3099👩🏽‍💻e\u0301🇯🇵!試" # 11 cells, leaving one cell before a wide glyph.
+    second = "語CB👨‍👩‍👦確認中" # 12 cells.
+    jobs = ["確認中の項目", nil, first + second, first + second + "!"].map.with_index do |text, i|
+      job("t#{i}", "idle", summary: text, summary_at: Time.now.to_i - 130)
+    end
+    rows = WatchDisplay.new(14, 32).lines(JSON.parse(JSON.generate(jobs)), 60).drop(3)
+    assert_equal 6, rows.size
+    assert rows[0].end_with?("確認中の項目")
+    assert rows[1].end_with?("-")
+    assert rows[2].end_with?(first)
+    assert_equal " " * 19 + second, rows[3]
+    assert rows[4].end_with?(first)
+    assert_equal " " * 19 + "語CB👨‍👩‍👦確認…", rows[5]
+  end
+
+  def test_height_never_splits_a_session_when_one_line_remains
+    jobs = 14.times.map do |i|
+      state = i.zero? ? "blocked" : i < 3 ? "working" : "idle"
+      text = i.zero? ? "確認待ち" : "長い現況の折り返しを確認しています。二行目も同じ欄に表示します。"
+      job("task%02d" % i, state, summary: text, summary_at: Time.now.to_i - 130)
+    end
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    raw = terminal(14, 78)
+    frame = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "")
+    assert_includes frame, "待機 11"
+    assert_equal 5, frame.lines.grep(/^task/).size
+    assert_equal 4, frame.lines.grep(/^ {23}/).size
+    assert_includes frame, "ほか 9件"
+    refute_includes frame, "task05"
+    refute_includes frame, "…"
+    assert_operator frame.lines.size, :<=, 14
+  end
+
+  def test_split_terminal_wraps_whole_graphemes_and_counts_hidden_jobs
     message = "か\u3099👩🏽‍💻e\u0301🇯🇵!" + "試験" * 30
     jobs = 11.times.map do |i|
       job("t#{i}", i < 5 ? "working" : "idle", i < 8, summary: message, summary_at: Time.now.to_i - 120)
     end
     File.write("#{@dir}/jobs", JSON.generate(jobs))
-    [[14, 48], [14, 32], [5, 28]].each do |rows, columns|
+    [[25, 48], [14, 32], [5, 28]].each do |rows, columns|
       raw = terminal(rows, columns)
       assert raw.valid_encoding?
       assert raw.end_with?("\e[?7h\e[?1049l")
@@ -391,12 +425,11 @@ class WatchTest < Minitest::Test
         width = line.scan(/\X/).sum { |glyph| glyph[0].ascii_only? ? 1 : 2 }
         assert_operator width, :<, columns
       end
-      if rows == 14
-        assert_equal 11, lines.grep(/^t\d/).size
-        assert_match(/か\u3099👩🏽‍💻e\u0301🇯🇵!試…$/, frame) if columns == 32
-      else
-        assert_equal "ほか 9件", lines.last
-      end
+      shown = { 25 => 11, 14 => 5, 5 => 1 }.fetch(rows)
+      assert_equal shown, lines.grep(/^t\d/).size
+      assert_equal shown, lines.grep(/^ +[試験]+…$/).size
+      assert_match(/か\u3099👩🏽‍💻e\u0301🇯🇵!試験$/, lines[3]) if columns == 32
+      assert_equal "ほか #{jobs.size - shown}件", lines.last if shown < jobs.size
     end
   end
 
@@ -413,6 +446,7 @@ class WatchTest < Minitest::Test
       assert_includes raw, "\e[33m承認待ち\e[0m"
       assert_includes raw, "\e[31m異常終了\e[0m"
       rows = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "").lines(chomp: true).drop(3)
+      rows.reject! { |line| line.start_with?(" ") }
       assert_equal 5, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
       assert_match(/nam\S* +承認待ち +2分 +仮/, rows[0])
       assert_match(/ski\S* +質問待ち +2分 +確/, rows[1])
@@ -431,7 +465,8 @@ class WatchTest < Minitest::Test
     jobs = tasks.map { |name| job(name, "working", summary: name, summary_at: Time.now.to_i) }
     jobs = JSON.parse(JSON.generate(jobs))
     [28, 32, 40, 48].each do |width|
-      rows = WatchDisplay.new(jobs.size + 3, width).lines(jobs, 60).drop(3)
+      rows = WatchDisplay.new(jobs.size * 2 + 3, width).lines(jobs, 60).drop(3)
+      rows.reject! { |line| line.start_with?(" ") }
       assert rows.any? { |row| row.split.first.include?("#") }, rows.join("\n")
       assert_equal jobs.size, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
       rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
