@@ -63,13 +63,13 @@ class FirstTurn
     end
   end
 
-  def self.submit(tasks, hint, thread, text, title = false)
+  def self.submit(tasks, hint, thread, text, prefix = "")
     raise "invalid Codex thread" unless UUID.match?(thread)
     io = open_socket(tasks.dir, hint, false)
     deadline = now + 5
-    # A UUID can never start with T. Keep the original register/report
+    # A UUID can never start with T or S. Keep the original register/report
     # framing so that any leading character is still valid in a report.
-    write_frame(io, (title ? "T" : "") + thread + text, deadline)
+    write_frame(io, prefix + thread + text, deadline)
     raise "first turn request rejected" unless read_frame(io, deadline) == "pending"
     puts "pending: supervisor will verify after this turn. Nothing queued yet."
   ensure
@@ -92,10 +92,16 @@ class FirstTurn
     deadline = FirstTurn.now + 1
     frame = FirstTurn.read_frame(peer, deadline)
     title = frame.start_with?("T")
-    frame = frame.delete_prefix("T") if title
+    status = frame.start_with?("S")
+    frame = frame.byteslice(1..) if title || status
     id = frame.byteslice(0, 36)
     body = frame.byteslice(36, frame.bytesize - 36)
     raise "invalid claim" unless UUID.match?(id) && id != @parent
+    if status
+      raise "unregistered status" unless @thread == id
+      yield Tasks.summary_text(body)
+      return FirstTurn.write_frame(peer, "pending", deadline)
+    end
     if title
       body.force_encoding("UTF-8")
       raise "invalid title" unless @thread == id && !@title && !@text &&

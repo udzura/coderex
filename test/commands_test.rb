@@ -108,6 +108,7 @@ class CommandsTest < Minitest::Test
     before = state_snapshot
     cli("register", ok: false)
     cli("report", "must not queue", ok: false)
+    cli("status", "must not overwrite", ok: false)
     assert_equal before, state_snapshot
     assert_empty log("queue")
   end
@@ -286,8 +287,11 @@ class CommandsTest < Minitest::Test
 
   def test_first_turn_rejects_another_conversation
     record = defer_first
+    cli("status", "--first-turn", @hint, "unverified")
     first_done(record.merge(command: ["codex", "resume", "77777777-7777-7777-8777-777777777777"]))
     await_first("failed")
+    refute first_state.key?("summary")
+    refute first_state.key?("summary_at")
     assert_nil first_state["child_thread"]
     assert_empty log("queue")
   end
@@ -322,7 +326,10 @@ class CommandsTest < Minitest::Test
 
   def test_first_turn_abandons_report_on_exit
     record = defer_first
+    cli("status", "--first-turn", @hint, "unfinished")
     stop_worker(BLOCK)
+    refute first_state.key?("summary")
+    refute first_state.key?("summary_at")
     first_done(record)
     await_first("failed")
     assert_nil first_state["child_thread"]
@@ -362,6 +369,8 @@ class CommandsTest < Minitest::Test
     record = defer_first
     replaced = first_state.merge("parent_thread" => "77777777-7777-7777-8777-777777777777")
     File.write(@env["EXIT_DURING_CHECK"], JSON.generate(replaced))
+    cli("status", "--first-turn", @hint, "wrong launch", ok: false)
+    refute first_state.key?("summary")
     first_done(record)
     Timeout.timeout(5) { sleep 0.02 while File.exist?(first_socket) }
     stop_worker(BLOCK)
