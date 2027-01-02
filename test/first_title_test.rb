@@ -25,7 +25,8 @@ class CommandsTest
         echo "$VIEW" ;;
       "window rename"|"block rename")
         test -e "$HOME/queue" || echo "too early" >> "$HOME/early"
-        printf '%s\0' "$@" >> "$HOME/rename"
+        printf '%s\0' "$@" >> "$HOME/rename" || exit 52
+        echo recorded > "$HOME/rename.done"
         exit "$RENAME_STATUS" ;;
     SH
     File.write(rex, File.read(rex).sub('"session inspect"') { actions + '"session inspect"' })
@@ -56,13 +57,16 @@ class CommandsTest
     assert_nil first_state["child_thread"]
   end
 
-  def finish_title(*records, expected: "queued")
+  def finish_title(*records, expected: "queued", expect_rename: false)
     assert_includes cli("report", "--first-turn", @hint, "private result"), "pending"
     assert_empty log("queue")
     first_done(*records)
     await_first(expected)
     if expected == "queued"
-      Timeout.timeout(5) { sleep 0.02 until File.exist?(File.join(@dir, "views")) }
+      # Stopping at the first view can invalidate the second ownership check.
+      marker = File.join(@dir, expect_rename ? "rename.done" : "views")
+      Timeout.timeout(5) { sleep 0.02 until File.size?(marker) }
+      assert_operator File.readlines(File.join(@dir, "views")).size, :>=, 2 if expect_rename
     end
     stop_worker(BLOCK)
     assert_empty log("early")
@@ -82,7 +86,7 @@ class CommandsTest
     @env["CODEX_THREAD_ID"] = CHILD
     propose_title
     cli("_worker_title", @hint, TITLE, ok: false)
-    finish_title(record)
+    finish_title(record, expect_rename: true)
     assert_equal ["window", "rename", "-s", SESSION, WINDOW, TITLE], log("rename")
     assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
     assert_equal "private result", JSON.parse(log("queue")[1].lines.last)["text"]
@@ -100,7 +104,7 @@ class CommandsTest
   def test_first_title_shared_pane_failure_cannot_suppress_report
     record = title_worker(shared: true, fail_rename: true)
     propose_title
-    finish_title(record)
+    finish_title(record, expect_rename: true)
     assert_equal ["block", "rename", "-s", SESSION, "-w", WINDOW, BLOCK, TITLE], log("rename")
     assert_equal [PARENT], log("queue").each_slice(2).map(&:first)
   end
