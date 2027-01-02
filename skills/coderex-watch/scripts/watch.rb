@@ -6,6 +6,7 @@ require "io/console"
 require "json"
 require "rbconfig"
 require_relative "display"
+require_relative "input"
 
 UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/
 THREAD = ENV["CODEX_THREAD_ID"].to_s
@@ -126,7 +127,7 @@ rescue StandardError
   nil # Distinguish a failed query from a successful empty result.
 end
 
-# Return a page offset for a key, zero for a resize, or nil at the fetch deadline.
+# Return a page offset, zero for a redraw, or nil at the fetch deadline.
 def wait_for_change(resized, deadline, input)
   readers = [resized]
   readers << input if input
@@ -139,11 +140,12 @@ def wait_for_change(resized, deadline, input)
       resized.read_nonblock(4096) # Coalesce a burst of resize events.
       return 0
     end
-    case input.read(1)
-    when "\x03" then raise Interrupt
-    when "n" then return 1
-    when "p" then return -1
-    when nil then readers.delete(input)
+    # getbyte buffers the rest of a burst across raw-mode changes on older Ruby.
+    if (byte = input.getbyte)
+      change = yield byte.chr
+      return change if change
+    else
+      readers.delete(input)
     end
   end
 end
@@ -152,6 +154,7 @@ def view(tool, seconds)
   STDOUT.sync = true
   tty = STDOUT.tty?
   page = 0 if tty && STDIN.tty?
+  keys = WatchInput.new if page
   color = tty && ENV["TERM"] != "dumb" && !ENV.key?("NO_COLOR")
   reset = color ? "\e[0m" : ""
   print "\e[?1049h", reset
@@ -165,11 +168,13 @@ def view(tool, seconds)
       loop do
         rows, columns = tty ? STDOUT.winsize : [0, 0]
         display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns, color: color)
-        lines = display.lines(jobs, seconds, fetched_at, page: page)
+        lines = display.lines(jobs, seconds, fetched_at, page: page, mouse: keys&.mouse)
         print "\e[H\e[2J\e[?7l", lines.join("\n"), reset, "\e[?7h"
         page = display.page if page
         change = if page && display.page_count > 1
-                   STDIN.raw(intr: true) { |input| wait_for_change(resized, deadline, input) }
+                   keys.read(display) do |input|
+                     wait_for_change(resized, deadline, input) { |byte| keys.feed(byte, display) }
+                   end
                  else
                    wait_for_change(resized, deadline, nil)
                  end

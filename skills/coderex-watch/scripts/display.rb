@@ -17,7 +17,8 @@ class WatchDisplay
 
   attr_reader :page, :page_count
 
-  def lines(jobs, seconds, now = Time.now, page: nil)
+  def lines(jobs, seconds, now = Time.now, page: nil, mouse: nil)
+    @buttons = nil
     @page = 0
     @page_count = 1
     title = "#{now.strftime('%H:%M:%S')}  #{seconds}秒ごと  Ctrl-C"
@@ -70,15 +71,52 @@ class WatchDisplay
     @page_count = pages.size
     @page = (page || 0).clamp(0, @page_count - 1)
     visible = pages[@page]
-    footer = "ほか #{jobs.size - visible.size}件"
-    if page
-      keys = @width < 23 ? "n/p" : "n次 p前"
-      footer = "#{@page + 1}/#{@page_count} #{keys} #{footer}"
-    end
-    lines + visible.flatten(1) + [clip(footer)]
+    lines.concat(visible.flatten(1))
+    hidden = jobs.size - visible.size
+    lines << (page ? pager(lines.size + 1, hidden, mouse) : clip("ほか #{hidden}件"))
+  end
+
+  def page_at(x, y)
+    @buttons && @buttons[[x, y]]
+  end
+
+  def mouse_available?
+    !@buttons.nil?
   end
 
   private
+
+  def pager(row, hidden, mouse)
+    position = "#{@page + 1}/#{@page_count}"
+    count = "ほか #{hidden}件"
+    if mouse.nil?
+      keys = @width < 23 ? "n/p" : "n次 p前"
+      return clip("#{position} #{keys} #{count}")
+    end
+
+    mode = mouse ? "ON" : "OFF"
+    # Reserve the wider ON layout even when OFF, so toggling never hides the controls.
+    [["p前", "n次", "m:クリック", count],
+     ["p前", "n次", "m:", count],
+     ["p", "n", "m:", count],
+     ["p", "n", "m:", "+#{hidden}"]].each do |prev, following, toggle, rest|
+      next if cells("#{position} [#{prev}] [#{following}] #{toggle}ON #{rest}") > @width
+
+      @buttons = {}
+      if mouse
+        prev = @page.zero? ? "(#{prev})" : "[#{prev}]"
+        following = @page + 1 == @page_count ? "(#{following})" : "[#{following}]"
+      end
+      column = cells(position) + 2
+      [[prev, -1], [following, 1]].each do |button, delta|
+        width = cells(button)
+        width.times { |i| @buttons[[column + i, row]] = delta } if button.start_with?("[")
+        column += width + 1
+      end
+      return "#{position} #{prev} #{following} #{toggle}#{mode} #{rest}"
+    end
+    clip("#{position} p/n +#{hidden}")
+  end
 
   # Apply SGR only after layout, and reset immediately after each label.
   def paint(line, label, state = label)
