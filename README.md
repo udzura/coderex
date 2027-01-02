@@ -17,15 +17,18 @@ make test
 
 ## Codex で Chief of Staff を使う
 
-普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は [`$coderex-worker`](skills/coderex-worker/SKILL.md) を別タブで `--no-done` 付きで起動します。子は `register` で会話を登録し、判断が必要なときと最終結果を伝えるときに `report` を使います。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
+普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は目的や優先順位を整理し、調査・実装・スキル作成などの実作業は原則として子に任せ、成果と根拠、判断が必要な点を取りまとめます。
 
-ビルド後、リポジトリのルートで両スキルを登録します。委譲用ヘルパーには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
+継続する仕事では、親が [`$coderex-worker`](skills/coderex-worker/SKILL.md) を別タブで `--no-done` 付きで起動します。子は `register` で会話を登録し、判断が必要なときと最終結果を伝えるときに `report` を使います。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
+
+ビルド後、リポジトリのルートで次のスキルを登録します。委譲と日報の PR 集計に使うスクリプトには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
 
 ```sh
 skills="${CODEX_HOME:-$HOME/.codex}/skills"
 mkdir -p "$skills"
 ln -s "$PWD/skills/chief-of-staff" "$skills/"
 ln -s "$PWD/skills/coderex-worker" "$skills/"
+ln -s "$PWD/skills/coderex-daily-report" "$skills/"
 ```
 
 Rex 内で新しく開いた Codex の会話に、次のように依頼します。
@@ -35,7 +38,13 @@ $chief-of-staff このリポジトリの差分と導入手順のレビューを�
 どちらも読み取りのみ。判断が必要な点と検証結果をまとめてください。
 ```
 
-以後は同じ会話を使います。`/compact` 後も親は `ls --json` と管理メモを照合できます。長い仕事で別の管理先がない場合、親は目的・判断・確認先などを coderex の状態ディレクトリ内の `chief-of-staff/<親スレッドID>.md` に記録します。これはスキルの運用手順で、CLI が自動保存する内容とは別です。
+同じ会話で、日付をまたいだ作業を [`$coderex-daily-report`](skills/coderex-daily-report/SKILL.md) で一本の日報にまとめることもできます。
+
+```text
+$coderex-daily-report で昨日の午前から今日の午前1時までの開発日報を作って。関連する PR へのリンクも添えてください。
+```
+
+`/compact` 後も親は `ls --json` と管理メモを照合できます。長い仕事で別の管理先がない場合、親は目的・判断・確認先などを coderex の状態ディレクトリ内の `chief-of-staff/<親スレッドID>.md` に記録します。これはスキルの運用手順で、CLI が自動保存する内容とは別です。
 
 ## レビューを依頼する例
 
