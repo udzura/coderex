@@ -5,13 +5,11 @@ require "fileutils"
 require "io/console"
 require "json"
 require "rbconfig"
+require_relative "display"
 
 UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/
 THREAD = ENV["CODEX_THREAD_ID"].to_s
 LABEL = "coderex-watch"
-STATES = { "blocked" => "判断待ち", "error" => "エラー", "working" => "作業中",
-           "starting" => "起動中", "running" => "稼働中", "done" => "待機", "idle" => "待機" }.freeze
-KINDS = { "question" => "質問", "permission" => "承認", "auth" => "認証" }.freeze
 
 def output(*args)
   text = IO.popen(args, err: File::NULL, &:read)
@@ -91,10 +89,12 @@ end
 def launch(tool, seconds, lock)
   rex = rex_path
   session = parent_session(rex)
+  # TERM and tty capability belong to the new Rex pane, not the launcher.
+  color_env = ENV.key?("NO_COLOR") ? ["--env", "NO_COLOR=1"] : []
   created = JSON.parse(output(rex, "run", "-s", session, "--focus=false", "--shell=none", "--json",
                               "--label", LABEL, "--cwd", Dir.pwd, "--env", "CODEX_THREAD_ID",
                               "--env", "CODEREX_STATE_DIR=#{state_dir}", "--env", "REX_BIN_DIR=#{File.dirname(rex)}",
-                              "--", RbConfig.ruby, File.expand_path(__FILE__), "--view", tool, seconds.to_s))
+                              *color_env, "--", RbConfig.ruby, File.expand_path(__FILE__), "--view", tool, seconds.to_s))
   block = created.fetch("block_ids").first
   window = created.fetch("window_id")
   raise unless /\Ablock:#{UUID}\z/.match?(block) && /\Awindow:#{UUID}\z/.match?(window)
@@ -110,11 +110,6 @@ def launch(tool, seconds, lock)
   puts "#{LABEL} #{block} (#{seconds}秒ごと)"
 end
 
-def status(job)
-  return "非稼働" unless job["live"]
-  STATES.fetch(job["state"], "不明")
-end
-
 def current_jobs(tool)
   jobs = JSON.parse(output(tool, "ls", "--json"))
   raise unless jobs.is_a?(Array)
@@ -127,67 +122,27 @@ def current_jobs(tool)
     live = history.select { |job| job["live"] }
     live.empty? ? [history.max_by { |job| job["updated_at"] }] : live
   end
-end
-
-def elapsed(seconds)
-  return "#{[seconds, 0].max}秒" if seconds < 60
-  return "#{seconds / 60}分" if seconds < 3600
-  return "#{seconds / 3600}時間" if seconds < 86400
-  "#{seconds / 86400}日"
-end
-
-def row(job, now, multiple)
-  task = job["task"]
-  task += " (#{job["block_id"][-6..]})" if multiple
-  detail = status(job)
-  progress = job["progress"]
-  if !job["live"]
-    detail += " エラー" if job["state"] == "error"
-    detail += " exit=#{job["exit_code"]}" if job["exit_code"].is_a?(Integer)
-  elsif %w[working blocked].include?(job["state"])
-    kind = KINDS[job["kind"]]
-    detail += " #{kind}" if kind && job["state"] == "blocked"
-    detail += " #{progress}%" if progress.is_a?(Integer) && progress.between?(0, 100)
-  end
-  updated = Time.at(job["updated_at"])
-  "#{detail}  #{task}  #{updated.strftime('%m/%d %H:%M:%S')} (#{elapsed(now.to_i - updated.to_i)}前)"
-end
-
-def summary(tool)
-  jobs = current_jobs(tool)
-  now = Time.now
-  groups = jobs.group_by { |job| status(job) }
-  order = (STATES.values.uniq + %w[不明 非稼働]) & groups.keys
-  totals = order.map { |name| "#{name} #{groups[name].size}" }
-  names = jobs.group_by { |job| job["task"] }
-  lines = ["担当 #{jobs.size}件  #{totals.join('  ')}", "状態  担当  最終更新 (経過)"]
-  order.each do |name|
-    groups[name].sort_by { |job| job["task"] }.each do |job|
-      lines << row(job, now, names[job["task"]].size > 1)
-    end
-  end
-  lines
 rescue StandardError
-  ["担当一覧の取得失敗。次の更新で再試行します。"]
+  nil # Distinguish a failed query from a successful empty result.
 end
 
 def view(tool, seconds)
   STDOUT.sync = true
-  print "\e[?1049h"
+  color = STDOUT.tty? && ENV["TERM"] != "dumb" && !ENV.key?("NO_COLOR")
+  reset = color ? "\e[0m" : ""
+  print "\e[?1049h", reset
   loop do
-    lines = summary(tool)
-    lines.unshift("#{LABEL}  #{Time.now.strftime('%H:%M:%S')}  #{seconds}秒ごと  Ctrl-C で終了")
-    height = STDOUT.winsize.first if STDOUT.tty?
-    if height && height > 3 && lines.size > height
-      lines = lines.take(height - 1) << "ほか #{lines.size - height + 1}件"
-    end
-    print "\e[H\e[2J\e[?7l", lines.join("\n"), "\e[?7h"
+    jobs = current_jobs(tool)
+    rows, columns = STDOUT.tty? ? STDOUT.winsize : [0, 0]
+    display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns, color: color)
+    lines = display.lines(jobs, seconds)
+    print "\e[H\e[2J\e[?7l", lines.join("\n"), reset, "\e[?7h"
     sleep seconds
   end
 rescue Interrupt
   # Ctrl-C closes the foreground view.
 ensure
-  print "\e[?7h\e[?1049l"
+  print reset, "\e[?7h\e[?1049l"
 end
 
 viewing = ARGV.first == "--view"

@@ -1,12 +1,15 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "io/console"
 require "json"
 require "minitest/autorun"
 require "open3"
+require "pty"
 require "rbconfig"
 require "tmpdir"
 require "timeout"
+require_relative "../skills/coderex-watch/scripts/display"
 
 class WatchTest < Minitest::Test
   SCRIPT = File.expand_path("../skills/coderex-watch/scripts/watch.rb", __dir__)
@@ -136,7 +139,7 @@ class WatchTest < Minitest::Test
       run.each_cons(2) do |flag, spec|
         next unless flag == "--env"
         key, value = spec.split("=", 2)
-        assert_includes %w[CODEX_THREAD_ID CODEREX_STATE_DIR REX_BIN_DIR], key
+        assert_includes %w[CODEX_THREAD_ID CODEREX_STATE_DIR REX_BIN_DIR NO_COLOR], key
         assert_nil value if key == "CODEX_THREAD_ID"
         env[key] = value || @env.fetch(key)
       end
@@ -148,7 +151,9 @@ class WatchTest < Minitest::Test
   end
 
   def test_parent_session_environment_and_duplicate_launch
+    @env["TERM"] = "dumb" # The launcher and the Rex terminal can have different capabilities.
     launch { assert_includes reject_launch, "already" }
+    refute_includes log.flatten, "NO_COLOR=1"
     assert_includes screen, "60秒"
     assert_equal [[%w[ls --json], @cwd, [THREAD, VIEW, "#{@cwd}/my state", @dir]]], log("calls")
     assert_includes reject_launch, "already"
@@ -158,8 +163,11 @@ class WatchTest < Minitest::Test
     refute_includes log.flatten, "PRIVATE"
     stop_view
     File.truncate("#{@dir}/rex.log", 0)
+    @env["NO_COLOR"] = "PRIVATE"
     launch("15")
     assert_includes screen, "15秒"
+    assert_includes log.find { |args| args.first == "run" }, "NO_COLOR=1"
+    refute_includes log.flatten, "PRIVATE"
   end
 
   def test_resumed_parent_without_a_rex_trust_rule
@@ -253,11 +261,160 @@ class WatchTest < Minitest::Test
     text = start_view
     assert_includes text, "担当 8件"
     assert_includes text, "判断待ち 2  エラー 1  作業中 1  待機 2  非稼働 2"
-    assert_match(/判断待ち 承認 0%.*tests/, text)
-    assert_match(/作業中 30%.*api \(333333\).*2分前/, text)
-    assert_match(/待機.*api \(222222\)/, text)
-    assert_match(/非稼働 エラー exit=7.*build/, text)
+    assert_match(/tests +承認待ち +2分 +- 0%/, text)
+    assert_match(/api \(333333\) +作業中 +2分 +- 30%/, text)
+    assert_match(/api \(222222\) +待機 +2分 +-/, text)
+    assert_match(/build +異常終了 +2分 +exit=7 -/, text)
     refute_match(/PRIVATE|exit=0|exit=31|#{THREAD}/, text)
+  end
+
+  def test_milestones_are_per_block_and_use_their_own_timestamp
+    old = { summary: "境界値を確認", summary_at: Time.now.to_i - 90_000 }
+    jobs = [job("api", "done", **old, first_turn: "queued"), job("db", "idle", **old, first_turn: "registered"),
+            job("docs", "idle", false, **old), job("docs", "working", block_id: VIEW, from_resume: true),
+            job("ui", "working", **old, first_turn: "waiting"), job("ci", "done", **old, first_turn: "sending"),
+            job("ops", "working", **old), job("legacy", "idle")]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    text = start_view.delete_suffix("\e[?7h")
+    assert_includes text, "担当 7件"
+    %w[api db ops].each { |task| assert_match(/#{task} +\S+ +1日 +境界値を確認/, text) }
+    %w[ui ci].each { |task| assert_match(/#{task} +\S+ +1日 +仮 境界値を確認/, text) }
+    %w[docs legacy].each { |task| assert_match(/#{task} +\S+ +2分 +-$/, text) }
+    assert_equal 5, text.scan("境界値を確認").size
+    refute_includes text, "PRIVATE"
+  end
+
+  def test_invalid_or_unconfirmed_milestones_are_omitted_without_losing_jobs
+    at = Time.now.to_i - 600
+    bad = ["", "　 ", nil, 1, ["PRIVATE"], "PRIVATE" + "x" * 94, "\u0301PRIVATE",
+           "PRIVATE\n次", "PRIVATE\r", "PRIVATE\t", "\e[31mPRIVATE", "\e]52;c;PRIVATE\a",
+           "\u009bPRIVATE", "PRIVATE\u007f", "PRIVATE\u2028", "\u202ePRIVATE", "PRIVATE\u200d", "\u3164"]
+    jobs = bad.each_with_index.map { |value, i| job("job#{i}", "working", summary: value, summary_at: at) }
+    %w[failed unknown unexpected].each do |phase|
+      jobs << job(phase, "error", first_turn: phase, summary: "PRIVATE", summary_at: at)
+    end
+    [nil, "invalid", -1, Time.now.to_i + 600].each_with_index do |stamp, i|
+      jobs << job("bad#{i}", "idle", summary: "PRIVATE", summary_at: stamp)
+    end
+    jobs = JSON.parse(JSON.generate(jobs))
+    jobs << jobs.first.merge("summary" => "PRIVATE\xFF")
+    lines = WatchDisplay.new(40, 80).lines(jobs, 60)
+    assert_equal jobs.size, lines.grep(/2分 +-$/).size
+    refute_match(/PRIVATE|\e/, lines.join)
+  end
+
+  def terminal(rows, columns, env = {})
+    PTY.open do |master, slave|
+      slave.winsize = [rows, columns]
+      pid = Process.spawn(@env.merge("TERM" => "xterm-256color").merge(env), RbConfig.ruby, SCRIPT, "--view", @tool,
+                          unsetenv_others: true, chdir: @cwd, in: slave, out: slave, err: "#{@dir}/err")
+      slave.close
+      raw = +"".b
+      Timeout.timeout(5) do
+        raw << master.readpartial(8192) until raw.include?("\e[?7h")
+        Process.kill("INT", pid)
+        raw << master.readpartial(8192) until raw.include?("\e[?1049l")
+        status = Process.wait2(pid).last
+        pid = nil
+        assert status.success?, File.read("#{@dir}/err")
+      end
+      raw.force_encoding("UTF-8")
+    ensure
+      if pid
+        Process.kill("KILL", pid)
+        Process.wait(pid)
+      end
+    end
+  end
+
+  def test_split_terminal_fits_eleven_jobs_and_clips_whole_graphemes
+    message = "か\u3099👩🏽‍💻e\u0301🇯🇵!" + "試験" * 30
+    jobs = 11.times.map do |i|
+      job("t#{i}", i < 5 ? "working" : "idle", i < 8, summary: message, summary_at: Time.now.to_i - 120)
+    end
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    [[14, 48], [14, 32], [5, 28]].each do |rows, columns|
+      raw = terminal(rows, columns)
+      assert raw.valid_encoding?
+      assert raw.end_with?("\e[?7h\e[?1049l")
+      frame = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "")
+      lines = frame.lines(chomp: true)
+      assert_equal rows, lines.size
+      lines.each do |line|
+        # These samples use two cells per Japanese glyph or emoji and one per Latin base.
+        width = line.scan(/\X/).sum { |glyph| glyph[0].ascii_only? ? 1 : 2 }
+        assert_operator width, :<, columns
+      end
+      if rows == 14
+        assert_equal 11, lines.grep(/^t\d/).size
+        assert_match(/か\u3099👩🏽‍💻e\u0301🇯🇵!試…$/, frame) if columns == 32
+      else
+        assert_equal "ほか 9件", lines.last
+      end
+    end
+  end
+
+  def test_similar_names_and_important_details_survive_narrow_splits
+    info = { summary: "確認を進めています", summary_at: Time.now.to_i - 130 }
+    jobs = [job("coderex-watch-dev", "working", **info),
+            job("coderex-name-dev", "blocked", **info, kind: "permission", first_turn: "waiting"),
+            job("coderex-skills", "blocked", **info, kind: "question"),
+            job("niao-disco-local", "blocked", **info, kind: "auth"),
+            job("niao-disco-dev", "error", false, **info, exit_code: 127)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    [28, 32, 40, 48, 80].each do |width|
+      raw = terminal(14, width)
+      assert_includes raw, "\e[33m承認待ち\e[0m"
+      assert_includes raw, "\e[31m異常終了\e[0m"
+      rows = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "").lines(chomp: true).drop(3)
+      assert_equal 5, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
+      assert_match(/nam\S* +承認待ち +2分 +仮/, rows[0])
+      assert_match(/ski\S* +質問待ち +2分 +確/, rows[1])
+      assert_match(/loc\S* +認証待ち +2分 +確/, rows[2])
+      assert_match(/wat\S* +作業中 +2分 +確/, rows[3])
+      assert_match(/dev +異常終了 +2分 +exit=127/, rows[4])
+      assert_includes rows[4], "確認" if width >= 40
+      rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
+    end
+  end
+
+  def test_abbreviations_stay_distinct_even_when_words_and_initials_overlap
+    tasks = %w[coderex-watch-dev coderex-name-dev coderex-skills niao-disco-local niao-disco-dev
+               coderex-watch coderex-name coderex-watch-pr coderex-name-pr niao-ui-local niao-ui-dev
+               extra-runner1-dev extra-runner2-dev]
+    jobs = tasks.map { |name| job(name, "working", summary: name, summary_at: Time.now.to_i) }
+    jobs = JSON.parse(JSON.generate(jobs))
+    [28, 32, 40, 48].each do |width|
+      rows = WatchDisplay.new(jobs.size + 3, width).lines(jobs, 60).drop(3)
+      assert rows.any? { |row| row.split.first.include?("#") }, rows.join("\n")
+      assert_equal jobs.size, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
+      rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
+    end
+  end
+
+  def test_color_is_limited_to_labels_and_reset_on_refresh_and_exit
+    jobs = [job("api", "working", summary: "エラーを検証中", summary_at: Time.now.to_i),
+            job("ci", "blocked"), job("db", "error"), job("ui", "idle"), job("ops", "closed", false)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    raw = terminal(14, 40)
+    { "作業中" => 36, "判断待ち" => 33, "エラー" => 31, "待機" => 2, "非稼働" => 2 }.each do |label, code|
+      assert_includes raw, "\e[#{code}m#{label}\e[0m"
+    end
+    assert_includes raw, "エラーを検証中"
+    assert raw.end_with?("\e[0m\e[?7h\e[0m\e[?7h\e[?1049l")
+    File.write("#{@dir}/fail", "")
+    failed = terminal(14, 40)
+    assert_includes failed, "\e[31m取得失敗\e[0m"
+    refute_match(/PRIVATE|0件/, failed)
+  end
+
+  def test_no_color_on_dumb_terminal_opt_out_or_pipe
+    File.write("#{@dir}/jobs", JSON.generate([job("api", "working")]))
+    @env["TERM"] = "xterm-256color"
+    [terminal(14, 40, "NO_COLOR" => "1"), terminal(14, 40, "TERM" => "dumb"), start_view].each do |raw|
+      assert_includes raw, "作業中"
+      refute_match(/\e\[[\d;]*m/, raw)
+    end
   end
 
   def test_rejects_invalid_or_unrelated_results

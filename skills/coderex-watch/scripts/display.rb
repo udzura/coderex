@@ -1,0 +1,199 @@
+# frozen_string_literal: true
+
+class WatchDisplay
+  STATES = { "blocked" => "判断待ち", "error" => "エラー", "working" => "作業中",
+             "starting" => "起動中", "running" => "稼働中", "done" => "待機", "idle" => "待機" }.freeze
+  KINDS = { "question" => "質問", "permission" => "承認", "auth" => "認証" }.freeze
+
+  COLORS = { "作業中" => 36, "判断待ち" => 33, "エラー" => 31, "取得失敗" => 31,
+             "待機" => 2, "非稼働" => 2 }.freeze
+
+  def initialize(rows, columns, color: false)
+    @color = color
+    @height = rows
+    @width = columns - 1 # Leave the rightmost cell empty even on the last line.
+  end
+
+  def lines(jobs, seconds, now = Time.now)
+    title = "#{now.strftime('%H:%M:%S')}  #{seconds}秒ごと  Ctrl-C"
+    title = "coderex-watch  #{title}" if @width >= 42
+    lines = [clip(title)]
+    unless jobs
+      lines << paint(clip("取得失敗。次の更新で再試行します。"), "取得失敗")
+      return lines.last(@height)
+    end
+
+    groups = jobs.group_by { |job| job["live"] ? STATES.fetch(job["state"], "不明") : "非稼働" }
+    order = (STATES.values.uniq + %w[不明 非稼働]) & groups.keys
+    lines << totals(jobs.size, order, groups)
+    return lines.take(@height) if jobs.empty? || @height <= 2
+
+    @age_width = @width < 40 ? 4 : 6
+    labels = task_labels(jobs)
+    lines << columns("担当", "状態", "経過", "現況") if @height >= jobs.size + 3
+    order.each do |state|
+      groups[state].sort_by { |job| job["task"] }.each do |job|
+        lines << row(job, labels.fetch(job), state, now.to_i)
+      end
+    end
+    if lines.size > @height
+      lines = lines.take(@height - 1) << clip("ほか #{lines.size - @height + 1}件")
+    end
+    lines
+  end
+
+  private
+
+  # Apply SGR only after layout, and reset immediately after each label.
+  def paint(line, label, state = label)
+    code = COLORS[state]
+    return line unless @color && code
+    line.sub(label) { "\e[#{code}m#{label}\e[0m" }
+  end
+
+  def totals(size, order, groups)
+    counts = order.map { |name| "#{name} #{groups[name].size}" }
+    full = "担当 #{size}件  #{counts.join('  ')}"
+    return full if cells(full) <= @width
+
+    compact = "#{size}件 #{counts.map { |count| count.delete(' ') }.join(' ')}"
+    return compact if cells(compact) <= @width
+
+    short = order.map { |name| "#{name[0]}#{groups[name].size}" }
+    clip("#{size}件 #{short.join(' ')}")
+  end
+
+  # Only the last column can contain arbitrary Unicode. Count Japanese and
+  # emoji as two cells, keeping combining marks and joined emoji together.
+  def cells(text)
+    text.size + text.count("^ -~")
+  end
+
+  def clip(text)
+    return "" if @width <= 0
+    return text if cells(text) <= @width
+
+    used = cut = 0
+    text.each_grapheme_cluster do |glyph|
+      narrow = /\A[ -~\uFF61-\uFF9F]\p{M}*\z/.match?(glyph) && !glyph.match?(/[\uFE0F\u20E3]/)
+      used += narrow ? 1 : 2
+      return text[0, cut] + "…" if used > @width && @width >= 2
+      return "" if used > @width
+      cut += glyph.size if used <= @width - 2
+    end
+    text
+  end
+
+  def milestone(job, now)
+    text, at = job.values_at("summary", "summary_at")
+    return unless text.is_a?(String) && text.valid_encoding? && text.size.between?(1, 100)
+    return unless at.is_a?(Integer) && at.between?(1, now)
+    # Reject the whole value on controls (including bidi and terminal escapes).
+    # Allow a joiner only inside an emoji sequence.
+    plain = text.gsub(/\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]?\K\u200D(?=\p{Extended_Pictographic})/, "")
+    return if plain.match?(/[\p{C}\p{Zl}\p{Zp}]/)
+    return if plain.match?(/[\p{Default_Ignorable_Code_Point}&&[^\uFE0E\uFE0F]]/)
+    return if plain.match?(/\A\p{M}/) || !plain.match?(/[^\p{Z}\p{M}]/)
+
+    case job["first_turn"]
+    when "waiting", "sending" then "仮 #{text}" if job["live"]
+    when nil, "registered", "queued" then text
+    end
+  end
+
+  def elapsed(seconds)
+    return "#{[seconds, 0].max}秒" if seconds < 60
+    return "#{seconds / 60}分" if seconds < 3600
+    return "#{seconds / 3600}h" if seconds < 86400 && @age_width == 4
+    return "#{seconds / 3600}時間" if seconds < 86400
+    "#{seconds / 86400}日"
+  end
+
+  def task_labels(jobs)
+    names = jobs.group_by { |job| job["task"] }
+    width = names.map { |name, list| name.size + (list.size > 1 ? 9 : 0) }.max
+    @task_width = width.clamp(4, ((@width - 3) / 5).clamp(4, 24))
+    words = Hash.new(0)
+    names.each_key do |name|
+      head, *rest = name.split(/[-._]+/)
+      rest.uniq.each { |word| words[[head, word]] += 1 }
+    end
+
+    # Prefer initials on collisions. Break remaining ties in task order, not state order.
+    ordered = jobs.sort_by { |job| [job["task"], job["block_id"]] }
+    groups = ordered.group_by { |job| task_name(job, names[job["task"]].size > 1, words) }
+    labels = {}.compare_by_identity
+    used = {}
+    groups.each do |name, group|
+      group.each do |job|
+        label = name
+        if group.size > 1
+          initials = job["task"].split(/[-._]+/).map { |part| part[0] }.join
+          label = "~" + initials[0, @task_width - 1] if initials.size > 1
+        end
+        if used[label]
+          suffix = "##{labels.size + 1}"
+          label = label[0, [@task_width - suffix.size, 0].max] + suffix
+        end
+        used[label] = true
+        labels[job] = label
+      end
+    end
+    labels
+  end
+
+  def task_name(job, multiple, words)
+    name = job["task"]
+    if multiple && name.size + 9 > @task_width
+      tail = [@task_width / 2, 6].min
+      name = name[0, @task_width - tail - 1] + "~" + job["block_id"][-tail..]
+    elsif multiple
+      name += " (#{job["block_id"][-6..]})"
+    elsif name.size > @task_width
+      # Prefer the distinguishing word in a family like project-{watch,name}-dev.
+      head, *rest = name.split(/[-._]+/)
+      word = rest.min_by { |part| words[[head, part]] }
+      if word
+        return "~" + word[0, 3] if @task_width == 4
+        suffix = word[0, @task_width - 2]
+        return head[0, @task_width - suffix.size - 1] + "~" + suffix
+      end
+      tail = (@task_width - 1) / 2
+      name = name[0, @task_width - tail - 1] + "~" + name[-tail..]
+    end
+    name
+  end
+
+  def columns(name, state, age, body, code = nil)
+    fields = [[name, @task_width], [state, 8], [age, @age_width]]
+    prefix = fields.map { |text, width| text.ljust(width - text.count("^ -~")) }.join(" ") + " "
+    if code
+      # Reserve the entire exit code before considering an ellipsis for the message.
+      room = @width - cells(prefix)
+      note = "exit=#{code}"
+      note = code.to_s if note.size > room
+      body = room >= note.size + 3 ? "#{note} #{body}" : note
+    end
+    clip(prefix + body)
+  end
+
+  def row(job, name, state, now)
+    text = milestone(job, now)
+    age = elapsed(now - (text ? job["summary_at"] : job["updated_at"]))
+    label = state
+    kind = KINDS[job["kind"]] if state == "判断待ち"
+    label = "#{kind}待ち" if kind
+    if !job["live"] && job["state"] == "error"
+      label = "異常終了"
+      state = "エラー"
+    end
+
+    code, pct = job.values_at("exit_code", "progress")
+    body = text || "-"
+    code = nil unless code.is_a?(Integer) && (state == "エラー" || (!job["live"] && !text))
+    if !text && %w[working blocked].include?(job["state"]) && pct.is_a?(Integer) && pct.between?(0, 100)
+      body += " #{pct}%"
+    end
+    paint(columns(name, label, age, body, code), label, state)
+  end
+end
