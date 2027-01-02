@@ -25,11 +25,11 @@ prompt = <<~PROMPT
   $coderex-worker として、この Rex タブで以下の依頼を担当してください。
   coderex の実行ファイルは #{tool.shellescape} です。
   初回は作業開始時に次のコマンドを一度実行し、親に会話を登録してください。
-  #{tool.shellescape} report '開始'
+  #{tool.shellescape} register
   判断待ちと最終結果も同じ実行ファイルの report で親に伝えてください。
   下記の範囲を守り、再委譲しないでください。報告に秘密情報を含めないでください。
 
   #{brief}
 PROMPT
 
-exec(tool, "notify", task, "--cwd", File.expand_path(dir), "--", "codex", prompt)
+exec(tool, "notify", task, "--cwd", File.expand_path(dir), "--no-done", "--", "codex", prompt)

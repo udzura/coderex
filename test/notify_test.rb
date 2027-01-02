@@ -53,8 +53,9 @@ class NotifyTest < Minitest::Test
     Timeout.timeout(10) { Open3.capture3(@env, TOOL, *args) }
   end
 
-  def child(*args)
-    invoke("_child", SESSION, THREAD, "test-1", "--", *args)
+  def child(*args, notify_done: true)
+    options = notify_done ? [] : ["--no-done"]
+    invoke("_child", SESSION, THREAD, "test-1", *options, "--", *args)
   end
 
   def report(state, block: BLOCK, id: "", kind: "", progress: nil, file: @env["EVENTS"])
@@ -126,6 +127,68 @@ class NotifyTest < Minitest::Test
     assert_equal ["done", "blocked kind=permission", "done", "error", "done"], notifications
   end
 
+  def test_no_done_records_success_without_queueing_turns_or_exit
+    20.times { report("working"); report("done"); report("idle") }
+    _, err, status = child("codex", "mock-agent", notify_done: false)
+    assert status.success?, err
+    refute File.exist?(@env["LOG"])
+    job = JSON.parse(File.read(File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")))
+    assert_equal [false, "done", 0], job.values_at("notify_done", "state", "exit_code")
+  end
+
+  def test_no_done_keeps_questions_permissions_auth_and_errors
+    %w[question permission auth].each do |kind|
+      report("working")
+      2.times { report("blocked", kind: kind) }
+      report("working")
+      report("done")
+    end
+    report("working")
+    report("error")
+    report("working")
+    report("done")
+    _, err, status = child("codex", "mock-agent", notify_done: false)
+    assert status.success?, err
+    assert_equal ["blocked kind=question", "blocked kind=permission", "blocked kind=auth", "error"], notifications
+  end
+
+  def test_no_done_preserves_nonzero_exit_after_success
+    report("working")
+    report("done")
+    _, _, status = child("/bin/sh", "-c", "sleep 0.25; exit 17", notify_done: false)
+    assert_equal 17, status.exitstatus
+    assert_equal ["error exit=17"], notifications
+  end
+
+  def test_no_done_skips_exit_fallback_without_a_status
+    assert child("/usr/bin/true", notify_done: false).last.success?
+    refute File.exist?(@env["LOG"])
+  end
+
+  def test_quiet_worker_only_queues_the_explicit_result
+    @env["CLI"] = TOOL
+    @env["CHILD"] = "88888888-8888-7888-8888-888888888888"
+    10.times { report("working"); report("done") }
+    stub("codex", <<~'SH')
+      if test "$1" = queue; then
+        printf '%s\0' "$3" "$5" >> "$LOG"
+        exit 0
+      fi
+      export CODEX_THREAD_ID="$CHILD"
+      export SNAPSHOT="{\"child\":{\"pid\":$PPID}}"
+      "$CLI" register || exit 1
+      "$CLI" report 'tests passed' || exit 2
+      exec sleep 0.25
+    SH
+    _, err, status = child("codex", "mock-agent", notify_done: false)
+    assert status.success?, err
+    queued = File.binread(@env["LOG"]).split("\0")
+    assert_equal 2, queued.size
+    assert_equal THREAD, queued.first
+    assert queued.last.start_with?("[coderex report]")
+    assert_equal "tests passed", JSON.parse(queued.last.lines.last).fetch("text")
+  end
+
   def test_non_codex_transitions_are_not_throttled
     2.times { report("working"); report("done") }
     assert child("/bin/sleep", "0.25").last.success?
@@ -133,12 +196,22 @@ class NotifyTest < Minitest::Test
   end
 
   def test_send_rearms_each_queued_turn_even_if_another_turn_is_in_progress
+    queue_during_turn(notify_done: true)
+    assert_equal ["done", "blocked kind=permission", "done", "done", "done"], notifications
+  end
+
+  def test_send_does_not_reenable_quiet_completions
+    queue_during_turn(notify_done: false)
+    assert_equal ["blocked kind=permission"], notifications
+  end
+
+  def queue_during_turn(notify_done:)
     @env["CLI"] = TOOL
     @env["CHILD"] = "88888888-8888-7888-8888-888888888888"
     report("working")
     report("done")
     FileUtils.cp(@env["EVENTS"], @env["EVENTS"] + ".turn")
-    report("working")
+    report("working", progress: 30)
     # Asking for permission, then resuming, still belongs to the current turn.
     after_send = @env["EVENTS"] + ".resume"
     report("working", progress: 90, file: after_send)
@@ -166,7 +239,7 @@ class NotifyTest < Minitest::Test
         resume)
           export SUPERVISOR=$PPID
           for i in $(seq 1 100); do
-            if test -s "$LOG" && grep -q '"state":"working"' "$JOB"; then break; fi
+            if test -s "$JOB" && grep -q '"progress":30' "$JOB"; then break; fi
             sleep 0.02
           done
           "$CLI" send "$REX_BLOCK" first || exit 1
@@ -179,9 +252,8 @@ class NotifyTest < Minitest::Test
           fi ;;
       esac
     SH
-    _, err, status = child("codex", "resume", @env["CHILD"])
+    _, err, status = child("codex", "resume", @env["CHILD"], notify_done: notify_done)
     assert status.success?, err
-    assert_equal ["done", "blocked kind=permission", "done", "done", "done"], notifications
   end
 
   def test_progress_is_visible_until_process_exits

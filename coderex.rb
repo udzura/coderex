@@ -3,11 +3,12 @@
 require "json"
 
 USAGE = <<~HELP
-  usage: coderex notify TASK [--cwd DIR] -- COMMAND [ARG ...]
+  usage: coderex notify TASK [--cwd DIR] [--no-done] -- COMMAND [ARG ...]
          coderex ls [--json]
          coderex send TASK|BLOCK TEXT|-
+         coderex register
          coderex report TEXT|-
-         coderex resume TASK|BLOCK
+         coderex resume TASK|BLOCK [--no-done]
 HELP
 UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
 
@@ -39,7 +40,7 @@ def tool_path
   abort "cannot find #{$0} in PATH"
 end
 
-def launch(tasks, task, thread, cwd, command)
+def launch(tasks, task, thread, cwd, command, notify_done)
   tasks.prepare
   # Bind the child to the calling session even if the user changes focus.
   session = rex_json(["session", "inspect", "--json"]).fetch("session_id")
@@ -49,15 +50,17 @@ def launch(tasks, task, thread, cwd, command)
     args.push("--env", key) unless ENV[key].to_s.empty?
   end
   args.push("--env", "CODEREX_STATE_DIR=#{tasks.dir}")
-  args.push("--", tool_path, "_child", session, thread, task, "--")
+  args.push("--", tool_path, "_child", session, thread, task)
+  args.push("--no-done") unless notify_done
+  args.push("--")
   created = rex_json(args + command)
   block = created.fetch("block_ids").first
-  tasks.register(block, session, thread, task, File.expand_path(cwd), command)
+  tasks.register(block, session, thread, task, File.expand_path(cwd), command, notify_done)
   puts block
 end
 
 class Reporter
-  def initialize(tasks, thread, task, block, program)
+  def initialize(tasks, thread, task, block, program, notify_done)
     @tasks = tasks
     @program = program
     @state = ""
@@ -65,12 +68,18 @@ class Reporter
     @task = task
     @block = block
     @last = ""
+    @notify_done = notify_done
     @done = DoneBackoff.new
   end
 
   def notify(state, detail)
     key = state + detail
     return if key == @last
+    # A successful turn and a successful exit both stay in the registry.
+    if state == "done" && !@notify_done
+      @last = key
+      return
+    end
     turn = @program == "codex" && state == "done" && detail.empty?
     if turn && !@done.ready?(Process.clock_gettime(Process::CLOCK_MONOTONIC).to_i)
       @last = key # Repeated snapshots of this turn must not wake the parent later.
@@ -223,10 +232,16 @@ def main(args)
     puts USAGE
     return
   end
-  abort USAGE unless %w[notify ls send report resume _child].include?(mode)
+  abort USAGE unless %w[notify ls send register report resume _child].include?(mode)
   tasks = Tasks.new
   block = ENV["REX_BLOCK"].to_s
   abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
+  if mode == "register"
+    abort USAGE unless args.empty?
+    job = reporting_task(tasks, block)
+    abort "not a Codex task" unless job["program"] == "codex"
+    return
+  end
   return report(tasks, block, message_arg(args)) if mode == "report"
 
   session = mode == "_child" ? args.shift.to_s : ""
@@ -241,25 +256,36 @@ def main(args)
   if mode == "send"
     return send_task(tasks, tasks.target(thread, task), message_arg(args))
   elsif mode == "resume"
-    abort USAGE unless args.empty? && !task.empty?
-    return resume_task(tasks, thread, tasks.target(thread, task))
+    abort USAGE if task.empty?
+    abort USAGE unless args.empty? || args == ["--no-done"]
+    return resume_task(tasks, thread, tasks.target(thread, task), args == ["--no-done"])
   end
 
   abort "invalid task name" unless /\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z/.match?(task)
-  cwd = Dir.pwd
-  if mode == "notify" && args.first == "--cwd"
-    args.shift
-    cwd = args.shift.to_s
-    abort "invalid working directory" unless Dir.exist?(cwd)
+  cwd = nil
+  notify_done = true
+  until args.empty? || args.first == "--"
+    case args.shift
+    when "--cwd"
+      abort USAGE if mode != "notify" || cwd
+      cwd = args.shift.to_s
+      abort "invalid working directory" unless Dir.exist?(cwd)
+    when "--no-done"
+      abort USAGE unless notify_done
+      notify_done = false
+    else
+      abort USAGE
+    end
   end
+  cwd ||= Dir.pwd
   abort USAGE unless args.shift == "--" && !args.empty?
   if mode == "notify"
-    launch(tasks, task, thread, cwd, args)
+    launch(tasks, task, thread, cwd, args, notify_done)
   else
     tasks.prepare
-    tasks.register(block, session, thread, task, cwd, args)
+    tasks.register(block, session, thread, task, cwd, args, notify_done)
     tasks.update(block, { "state" => "running", "supervisor_pid" => Process.pid })
-    reporter = Reporter.new(tasks, thread, task, block, File.basename(args.first))
+    reporter = Reporter.new(tasks, thread, task, block, File.basename(args.first), notify_done)
     code = supervise(session, reporter, args)
     reporter.finish(code)
     exit code

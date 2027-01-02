@@ -101,11 +101,13 @@ class CommandsTest < Minitest::Test
     assert_equal BLOCK, delegate(tool, brief).strip
     args = log("run")
     assert_equal @cwd, args.fetch(args.index("--cwd") + 1)
-    assert_equal ["--", "codex"], args.last(3).first(2)
+    assert_equal ["review", "--no-done", "--", "codex"], args.last(5).first(4)
+    refute JSON.parse(cli("ls", "--json")).first.fetch("notify_done")
     prompt = args.last
     assert_includes prompt, "$coderex-worker"
     assert_includes prompt, brief
-    assert_equal [tool, "report", "開始"], Shellwords.split(prompt.lines.find { |l| l.include?(" report '開始'") })
+    assert_equal [tool, "register"], Shellwords.split(prompt.lines.find { |l| l.end_with?(" register\n") })
+    refute_includes prompt, "report '開始'"
     refute File.exist?(File.join(@dir, "unexpected"))
     delegate(tool, "same assignment", ok: false)
     assert_equal args, log("run")
@@ -142,6 +144,47 @@ class CommandsTest < Minitest::Test
     @env["RECORDS"] = '{"records":[]}'
     cli("send", BLOCK, "--more")
     assert_equal [CHILD, text, CHILD, "--more"], log("queue")
+  end
+
+  def test_no_done_is_forwarded_and_survives_resume
+    cli("notify", "review", "--no-done", "--cwd", @cwd, "--", "codex", "resume", CHILD)
+    assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+    refute JSON.parse(cli("ls", "--json")).first.fetch("notify_done")
+    cli("send", BLOCK, "follow up")
+    assert_equal [CHILD, "follow up"], log("queue")
+    record = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    refute JSON.parse(File.read(record)).key?("pending_sends")
+    @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK)
+    assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+  end
+
+  def test_legacy_record_keeps_completion_notifications_and_literal_argv
+    seed("resume", CHILD)
+    file = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    File.write(file, JSON.generate(JSON.parse(File.read(file)).except("notify_done")))
+    @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK)
+    assert_equal ["review", "--", "codex", "resume", CHILD], log("run").last(5)
+    refute_includes log("run"), "--no-done"
+  end
+
+  def test_resume_can_silence_an_old_task_only_after_it_closes
+    seed("resume", CHILD)
+    cli("resume", BLOCK, "--no-done", ok: false)
+    assert_empty log("focus")
+    assert_empty log("run")
+    @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
+    cli("resume", BLOCK, "--no-done")
+    assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+  end
+
+  def test_no_done_is_only_an_option_before_the_separator
+    cli("notify", "review", "--no-done", "--no-done", "--", "codex", ok: false)
+    cli("notify", "review", "--no-done", "--", ok: false)
+    assert_empty log("run")
+    cli("notify", "review", "--", "codex", "--no-done")
+    assert_equal ["review", "--", "codex", "--no-done"], log("run").last(4)
   end
 
   def test_ambiguous_task_requires_block_id
@@ -200,6 +243,37 @@ class CommandsTest < Minitest::Test
     @env.update("BLOCKS" => '', "NEW_BLOCK" => OTHER)
     cli("resume", "review")
     assert_equal ["codex", "resume", CHILD], log("run").last(3)
+  end
+
+  def test_register_binds_the_child_without_queueing_a_message
+    seed("private prompt")
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD, "RECORDS" => '{"records":[]}')
+    2.times { assert_empty cli("register") }
+    assert_empty log("queue")
+    @env["CODEX_THREAD_ID"] = PARENT
+    assert_equal CHILD, JSON.parse(cli("ls", "--json")).first.fetch("child_thread")
+    cli("send", BLOCK, "follow up")
+    assert_equal [CHILD, "follow up"], log("queue")
+  end
+
+  def test_register_rejects_invalid_identity_and_inactive_blocks
+    seed("resume", CHILD)
+    @env["REX_BLOCK"] = BLOCK
+    [nil, PARENT, "not-a-uuid", "77777777-7777-7777-8777-777777777777"].each do |thread|
+      @env["CODEX_THREAD_ID"] = thread
+      cli("register", ok: false)
+    end
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register", "unexpected text", ok: false)
+    file = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    job = JSON.parse(File.read(file))
+    assert_equal CHILD, job.fetch("child_thread")
+    File.write(file, JSON.generate(job.merge("exit_code" => 0)))
+    cli("register", ok: false)
+    File.write(file, JSON.generate(job.merge("program" => "sh", "child_thread" => nil)))
+    cli("register", ok: false)
+    assert_nil JSON.parse(File.read(file)).fetch("child_thread")
+    assert_empty log("queue")
   end
 
   def test_no_routing_to_changed_or_parent_thread
