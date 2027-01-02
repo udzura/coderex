@@ -19,13 +19,14 @@ make test
 
 普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。新しい仕事は親が別タブの [`$coderex-worker`](skills/coderex-worker/SKILL.md) に渡し、子が `report` で会話を登録します。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
 
-ビルド後、リポジトリのルートで両スキルを登録します。委譲用ヘルパーには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
+ビルド後、リポジトリのルートで次のスキルを登録します。委譲と定期サマリのヘルパーには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
 
 ```sh
 skills="${CODEX_HOME:-$HOME/.codex}/skills"
 mkdir -p "$skills"
 ln -s "$PWD/skills/chief-of-staff" "$skills/"
 ln -s "$PWD/skills/coderex-worker" "$skills/"
+ln -s "$PWD/skills/coderex-watch" "$skills/"
 ```
 
 Rex 内で新しく開いた Codex の会話に、次のように依頼します。
@@ -34,6 +35,8 @@ Rex 内で新しく開いた Codex の会話に、次のように依頼します
 $chief-of-staff このリポジトリの差分と導入手順のレビューを別々の子に依頼して。
 どちらも読み取りのみ。判断が必要な点と検証結果をまとめてください。
 ```
+
+親の会話で「[`$coderex-watch`](skills/coderex-watch/SKILL.md) で定期サマリのタブを開いて」と頼むと、フォーカスを保ったまま専用タブが開きます。この親の担当状況を既定で60秒ごとに更新します。「30秒ごと」のように指定もできます。表示中のモデル利用や親への通知はありません。専用タブで Ctrl-C を押すか、タブを閉じると終了します。
 
 以後は同じ会話を使います。`/compact` 後も親は `ls --json` と管理メモを照合できます。長い仕事で別の管理先がない場合、親は目的・判断・確認先などを coderex の状態ディレクトリ内の `chief-of-staff/<親スレッドID>.md` に記録します。これはスキルの運用手順で、CLI が自動保存する内容とは別です。
 
