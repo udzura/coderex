@@ -17,9 +17,13 @@ make test
 
 ## Codex で Chief of Staff を使う
 
-普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は [`$coderex-worker`](skills/coderex-worker/SKILL.md) を別タブで `--no-done` 付きで起動します。子は `register` で会話を登録し、判断が必要なときと最終結果を伝えるときに `report` を使います。親は `ls` で担当を確認し、`send` で追加の依頼を送り、必要なら `resume` で同じ会話に戻れます。
+普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は目的や優先順位を整理し、成果と根拠、判断が必要な点を取りまとめます。単発の調査やスキル作成、日報の執筆も、原則として Rex の別タブで動く子 Codex が担当します。
 
-ビルド後、リポジトリのルートで次のスキルを登録します。委譲と定期サマリのヘルパーには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
+親は `coderex ls --json` で担当を確認し、稼働中の担当には `coderex send` で依頼します。適切な担当がいなければ [delegate.rb](skills/chief-of-staff/scripts/delegate.rb) で [`$coderex-worker`](skills/coderex-worker/SKILL.md) を新しいタブに `--no-done` 付きで起動します。子は `register` で会話を登録し、判断待ちと最終結果を `report` で伝えます。終了した会話も `resume` で再開できます。
+
+委譲方法はユーザーの指定を優先します。Rex が使えない場合は親が状況を伝えます。組み込みサブエージェントへの自動切り替えは行いません。
+
+ビルド後、リポジトリのルートで次のスキルを登録します。委譲、定期サマリ、日報の PR 集計に使うスクリプトには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
 
 ```sh
 skills="${CODEX_HOME:-$HOME/.codex}/skills"
@@ -27,6 +31,7 @@ mkdir -p "$skills"
 ln -s "$PWD/skills/chief-of-staff" "$skills/"
 ln -s "$PWD/skills/coderex-worker" "$skills/"
 ln -s "$PWD/skills/coderex-watch" "$skills/"
+ln -s "$PWD/skills/coderex-daily-report" "$skills/"
 ```
 
 Rex 内で新しく開いた Codex の会話に、次のように依頼します。
@@ -38,7 +43,15 @@ $chief-of-staff このリポジトリの差分と導入手順のレビューを�
 
 親の会話で「[`$coderex-watch`](skills/coderex-watch/SKILL.md) で定期サマリのタブを開いて」と頼むと、フォーカスを保ったまま専用タブが開きます。この親の担当状況を既定で60秒ごとに更新します。「30秒ごと」のように指定もできます。表示中のモデル利用や親への通知はありません。専用タブで Ctrl-C を押すか、タブを閉じると終了します。
 
-以後は同じ会話を使います。`/compact` 後も親は `ls --json` と管理メモを照合できます。長い仕事で別の管理先がない場合、親は目的・判断・確認先などを coderex の状態ディレクトリ内の `chief-of-staff/<親スレッドID>.md` に記録します。これはスキルの運用手順で、CLI が自動保存する内容とは別です。
+同じ会話で、日付をまたいだ作業を [`$coderex-daily-report`](skills/coderex-daily-report/SKILL.md) で一本の日報にまとめることもできます。
+
+```text
+$coderex-daily-report で昨日の午前から今日の午前1時までの開発日報を作って。関連する PR へのリンクも添えてください。
+```
+
+「今日の気づき」は専用タブ `daily-insights` に直接書くか、親に記録を頼めます。日報には `reports/insights/YYYY-MM-DD.md`（日本時間）から対象期間の気づきを取り込みます。本文の先頭に `[非公開]` を付けた項目は、続きの行も含めて日報から除外します。
+
+`/compact` 後も親は `ls --json` と管理メモを照合できます。長い仕事で別の管理先がない場合、親は目的・判断・確認先などを coderex の状態ディレクトリ内の `chief-of-staff/<親スレッドID>.md` に記録します。これはスキルの運用手順で、CLI が自動保存する内容とは別です。
 
 ## レビューを依頼する例
 

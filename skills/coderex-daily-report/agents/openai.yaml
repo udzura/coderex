@@ -1,0 +1,4 @@
+interface:
+  display_name: "Coderex Daily Report"
+  short_description: "親子の作業記録と GitHub を照合し、成果と発見を開発日報にまとめる"
+  default_prompt: "$coderex-daily-report で今日の開発日報を作ってください。技術的な発見と検証結果に、関連する PR や再現手順へのリンクを添えてください。"
