@@ -348,9 +348,10 @@ class WatchTest < Minitest::Test
     refute_match(/PRIVATE|\e/, lines.join)
   end
 
-  def read_frame(master)
+  def read_frame(master, mouse: false)
     raw = +"".b
-    raw << master.readpartial(8192) until raw.include?("\e[?7h")
+    marker = mouse ? "\e[?1000h" : "\e[?7h"
+    raw << master.readpartial(8192) until raw.include?(marker)
     raw.force_encoding("UTF-8")
   end
 
@@ -491,7 +492,7 @@ class WatchTest < Minitest::Test
     end
     File.write("#{@dir}/jobs", JSON.generate(jobs))
     raw = terminal(14, 78, { "NO_COLOR" => "1" }) do |master, pid, first|
-      assert_includes first, "1/3 n次 p前 ほか 9件"
+      assert_includes first, "1/3 p前 n次 m:クリックOFF ほか 9件"
       all = first.scan(/task\d+/)
       File.write("#{@dir}/jobs", "[]")
       master.write("n")
@@ -500,7 +501,7 @@ class WatchTest < Minitest::Test
       all.concat(second.scan(/task\d+/))
       master.write("n")
       last = read_frame(master)
-      assert_includes last, "3/3 n次 p前 ほか 10件"
+      assert_includes last, "3/3 p前 n次 m:クリックOFF ほか 10件"
       expected = jobs.take(3).reverse + jobs.drop(3).reverse
       assert_equal expected.map { |j| j[:task] }, all + last.scan(/task\d+/)
       master.write("p")
@@ -524,10 +525,127 @@ class WatchTest < Minitest::Test
     assert File.zero?("#{@cwd}/my state/watch/#{THREAD}")
   end
 
+  def put_paged_jobs
+    at = Time.now.to_i
+    jobs = 14.times.map { |i| job("task%02d" % i, "idle", summary: "確認" * 18, summary_at: at) }
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+  end
+
+  def test_mouse_is_opt_in_and_uses_only_visible_buttons_on_the_footer
+    put_paged_jobs
+    terminal(14, 78, "NO_COLOR" => "1") do |master, _, first|
+      assert_includes first, "1/3 p前 n次 m:クリックOFF"
+      refute_match(/\e\[\?100[06]/, first)
+      click = "\e[<0;11;14M\e[<0;11;14m"
+      master.write(click)
+      assert_nil IO.select([master], nil, nil, 0.05)
+      master.write("\em") # A lone Escape must not eat the toggle.
+      on = read_frame(master, mouse: true)
+      assert_includes on, "1/3 (p前) [n次] m:クリックON"
+      assert_includes on, "\e[?1006h\e[?1000h"
+      master.write("\e[<0;11;13M\e[<0;10;14M\e[<0;16;14M\e[<0;6;14M")
+      master.write("\e[<2;11;14M\e[<64;11;14M\e[<32;11;14M\e[<4;11;14M")
+      master.write("\e[<0;bad;14m\e[<0;#{"9" * 128};14m")
+      assert_nil IO.select([master], nil, nil, 0.1)
+
+      master.write("\e[<0;1")
+      assert_nil IO.select([master], nil, nil, 0.05)
+      master.write("5;14M\e[<0;15;14")
+      assert_includes read_frame(master, mouse: true), "2/3 [p前] [n次]"
+      assert_nil IO.select([master], nil, nil, 0.6) # Delayed release, past the partial input timeout.
+      master.write("m")
+      assert_nil IO.select([master], nil, nil, 0.05)
+      master.write(click)
+      assert_includes read_frame(master, mouse: true), "3/3 [p前] (n次)"
+      master.write("\e[<0;6;14M") # The short last page has its footer on row 12.
+      assert_nil IO.select([master], nil, nil, 0.05)
+      master.write("\e[<0;8;12M")
+      assert_includes read_frame(master, mouse: true), "2/3"
+      master.write("p")
+      assert_includes read_frame(master, mouse: true), "1/3"
+      master.write("m")
+      off = read_frame(master)
+      assert_includes off, "\e[?1000l\e[?1006l"
+      assert_includes off, "m:クリックOFF"
+      master.write(click + "n")
+      assert_includes read_frame(master), "2/3 p前 n次 m:クリックOFF"
+      assert_equal 1, log("calls").size
+    end
+  end
+
+  def test_mouse_restores_the_terminal_across_resize_and_interrupt
+    put_paged_jobs
+    raw = terminal(14, 78, "NO_COLOR" => "1") do |master, pid, _|
+      master.write("m")
+      read_frame(master, mouse: true)
+
+      master.write("\e[<0;10;")
+      assert_nil IO.select([master], nil, nil, 0.05)
+      master.winsize = [34, 78]
+      Process.kill("WINCH", pid)
+      single = read_frame(master)
+      assert_includes single, "\e[?1000l\e[?1006l"
+      refute_includes single, "クリック"
+      assert master.echo?
+      master.winsize = [6, 24]
+      Process.kill("WINCH", pid)
+      assert_includes read_frame(master, mouse: true), "1/14 (p) [n] m:ON +13"
+      master.write("6M") # Discard reports that began before the resize.
+      assert_nil IO.select([master], nil, nil, 0.05)
+      master.write("\e[<0;10;6M")
+      assert_includes read_frame(master, mouse: true), "2/14"
+      master.write("\e[<0;")
+      assert_nil IO.select([master], nil, nil, 0.6)
+      master.write("p")
+      assert_includes read_frame(master, mouse: true), "1/14"
+      assert_equal 1, log("calls").size
+      master.write("\e[<0;") # Interrupt even while waiting for the rest.
+    end
+    assert raw.end_with?("\e[?1000l\e[?1006l\e[?7h\e[?1049l")
+    assert File.zero?("#{@cwd}/my state/watch/#{THREAD}")
+  end
+
+  def test_hidden_mouse_toggle_does_not_arm_clicks_on_resize
+    jobs = 43.times.map { |i| job("t%02d" % i, "idle") }
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    terminal(6, 19) do |master, pid, _|
+      4.times { master.write("n"); read_frame(master) }
+      [19, 20, 21].each do |width|
+        master.winsize = [6, width]
+        Process.kill("WINCH", pid)
+        assert_includes read_frame(master), "5/22 p/n +41"
+        master.write("m")
+        assert_nil IO.select([master], nil, nil, 0.05)
+      end
+      master.winsize = [6, 78]
+      Process.kill("WINCH", pid)
+      assert_includes read_frame(master), "5/22 p前 n次 m:クリックOFF"
+      master.write("m")
+      read_frame(master, mouse: true)
+      master.winsize = [6, 21]
+      Process.kill("WINCH", pid)
+      assert_includes read_frame(master), "\e[?1000l\e[?1006l"
+      master.winsize = [6, 78]
+      Process.kill("WINCH", pid)
+      assert_includes read_frame(master, mouse: true), "5/22 [p前] [n次] m:クリックON"
+    end
+    raw = terminal(6, 78, "TERM" => "dumb") do |master, _, first|
+      refute_includes first, "m:"
+      master.write("mn")
+      assert_includes read_frame(master), "2/22"
+    end
+    refute_match(/\e\[\?100[06]/, raw)
+  end
+
   def test_two_digit_page_and_hidden_counts_fit_a_narrow_footer
     jobs = 14.times.map { |i| job("t#{i}", "idle", summary: "確認中", summary_at: Time.now.to_i) }
     lines = WatchDisplay.new(6, 24).lines(JSON.parse(JSON.generate(jobs)), 60, page: 13)
     assert_equal "14/14 n次 p前 ほか 13件", lines.last
+    display = WatchDisplay.new(6, 24)
+    footer = display.lines(JSON.parse(JSON.generate(jobs)), 60, page: 13, mouse: true).last
+    assert_equal "14/14 [p] (n) m:ON +13", footer
+    assert_equal(-1, display.page_at(7, 6))
+    assert_nil display.page_at(11, 6)
   end
 
   def test_one_wrapped_entry_needs_no_pager_even_at_three_rows
@@ -540,20 +658,25 @@ class WatchTest < Minitest::Test
   end
 
   def test_page_keys_do_not_postpone_refresh_or_read_from_a_pipe
-    jobs = 14.times.map { |i| job("work%02d" % i, "idle", summary: "確認" * 18, summary_at: Time.now.to_i) }
-    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    put_paged_jobs
     text = start_view
     assert_includes text, "ほか"
-    refute_includes text, "n次"
+    refute_match(/n次|m:|\e\[\?100[06]/, text)
     stop_view
     terminal(14, 78, {}, "3") do |master, _, _|
       start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       File.write("#{@dir}/jobs", "[]")
       assert_nil IO.select([master], nil, nil, 1.5)
+      master.write("m")
+      read_frame(master, mouse: true)
+      master.write("\e[<0;11;14M")
+      assert_includes read_frame(master, mouse: true), "2/3"
       master.write("n")
-      assert_includes read_frame(master), "2/3"
+      assert_includes read_frame(master, mouse: true), "3/3"
       assert_equal 2, log("calls").size
+      master.write("\e[<0;") # A partial report must not delay the fetch.
       refreshed = read_frame(master)
+      assert_includes refreshed, "\e[?1000l\e[?1006l"
       assert_in_delta 3, Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, 1
       assert_includes refreshed, "担当 0件"
       refute_includes refreshed, "n次"
