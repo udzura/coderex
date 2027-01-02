@@ -20,19 +20,20 @@ class NotifyTest < Minitest::Test
       "PATH" => "#{@dir}:/bin:/usr/bin", "REX_BIN_DIR" => @dir,
       "REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => THREAD, "REX_SERVER" => nil,
       "LOG" => "#{@dir}/log", "EVENTS" => "#{@dir}/events",
-      "SNAPSHOT" => '{"records":[]}'
+      "SNAPSHOT" => '{"records":[]}', "CODEREX_STATE_DIR" => "#{@dir}/state"
     }
     File.write(@env["EVENTS"], "")
     stub("rex", <<~'SH')
       case "$1" in
         session) echo '{"session_id":"session:22222222-2222-7222-8222-222222222222"}' ;;
-        run) printf '%s\0' "$@" > "$LOG"; echo '{"block_ids":["block:new"]}' ;;
+        run) printf '%s\0' "$@" > "$LOG"; echo '{"block_ids":["block:44444444-4444-7444-8444-444444444444"]}' ;;
         events) cat "$EVENTS"; exec sleep 8 ;;
         block) echo "$SNAPSHOT" ;;
         *) exit 55 ;;
       esac
     SH
     stub("codex", <<~'SH')
+      if test "$1" = mock-agent; then exec /bin/sleep 0.25; fi
       test "$1" = queue && test "$2" = --thread && test "$4" = --message || exit 56
       printf '%s %s\n' "$3" "$5" >> "$LOG"
     SH
@@ -56,11 +57,11 @@ class NotifyTest < Minitest::Test
     invoke("_child", SESSION, THREAD, "test-1", "--", *args)
   end
 
-  def report(state, block: BLOCK, id: "", kind: "")
-    record = { state: state, kind: kind, title: "SECRET", msg: "SECRET" }
+  def report(state, block: BLOCK, id: "", kind: "", progress: nil, file: @env["EVENTS"])
+    record = { state: state, kind: kind, progress: progress, title: "SECRET", msg: "SECRET" }
     payload = { block_id: block, name: "program_status_changed", payload: { id: id, record: record } }
     event = { type: "block_event", payload: payload }
-    File.open(@env["EVENTS"], "a") { |f| f.puts JSON.generate(type: "session_event", payload: { event: event }) }
+    File.open(file, "a") { |f| f.puts JSON.generate(type: "session_event", payload: { event: event }) }
   end
 
   def notifications
@@ -76,7 +77,7 @@ class NotifyTest < Minitest::Test
     command = ["codex", "exec", "it's a string\n$(echo untouched)"]
     out, err, status = invoke("notify", "test-1", "--cwd", @dir, "--", *command)
     assert status.success?, err
-    assert_equal "block:new\n", out
+    assert_equal "block:44444444-4444-7444-8444-444444444444\n", out
     args = File.binread(@env["LOG"]).split("\0")
     assert_includes args, "--focus=false"
     assert_includes args, "--keep-open"
@@ -108,10 +109,130 @@ class NotifyTest < Minitest::Test
     assert_equal ["blocked kind=question", "blocked kind=permission", "done"], notifications
   end
 
+  def test_codex_backoff_applies_only_to_automatic_done
+    7.times { report("working"); report("done") }
+    report("working")
+    report("blocked", kind: "permission")
+    report("working")
+    report("done")
+    report("working")
+    report("error")
+    report("working")
+    report("done")
+    report("working")
+    report("done")
+    _, err, status = child("codex", "mock-agent")
+    assert status.success?, err
+    assert_equal ["done", "blocked kind=permission", "done", "error", "done"], notifications
+  end
+
+  def test_non_codex_transitions_are_not_throttled
+    2.times { report("working"); report("done") }
+    assert child("/bin/sleep", "0.25").last.success?
+    assert_equal ["done", "done"], notifications
+  end
+
+  def test_send_rearms_each_queued_turn_even_if_another_turn_is_in_progress
+    @env["CLI"] = TOOL
+    @env["CHILD"] = "88888888-8888-7888-8888-888888888888"
+    report("working")
+    report("done")
+    FileUtils.cp(@env["EVENTS"], @env["EVENTS"] + ".turn")
+    report("working")
+    # Asking for permission, then resuming, still belongs to the current turn.
+    after_send = @env["EVENTS"] + ".resume"
+    report("working", progress: 90, file: after_send)
+    report("blocked", kind: "permission", file: after_send)
+    report("working", file: after_send)
+    report("done", file: after_send)
+    @env["JOB"] = File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")
+    stub("rex", <<~'SH')
+      case "$1 $2" in
+        "events "*)
+          cat "$EVENTS"
+          while ! test -f "$LOG.sent"; do sleep 0.02; done
+          cat "$EVENTS.resume" "$EVENTS.turn" "$EVENTS.turn" "$EVENTS.turn"
+          exec sleep 8 ;;
+        "block ls") echo "$REX_BLOCK" ;;
+        "block call")
+          case "$*" in
+            *process) printf '{"child":{"pid":%s},"foreground":{"name":"codex"}}\n' "$SUPERVISOR" ;;
+            *) echo "$SNAPSHOT" ;;
+          esac ;;
+      esac
+    SH
+    stub("codex", <<~'SH')
+      case "$1" in
+        resume)
+          export SUPERVISOR=$PPID
+          for i in $(seq 1 100); do
+            if test -s "$LOG" && grep -q '"state":"working"' "$JOB"; then break; fi
+            sleep 0.02
+          done
+          "$CLI" send "$REX_BLOCK" first || exit 1
+          "$CLI" send "$REX_BLOCK" second || exit 1
+          touch "$LOG.sent"
+          exec sleep 0.5 ;;
+        queue)
+          if test "$3" != "$CHILD"; then
+            printf '%s %s\n' "$3" "$5" >> "$LOG"
+          fi ;;
+      esac
+    SH
+    _, err, status = child("codex", "resume", @env["CHILD"])
+    assert status.success?, err
+    assert_equal ["done", "blocked kind=permission", "done", "done", "done"], notifications
+  end
+
+  def test_progress_is_visible_until_process_exits
+    report("working", progress: 40)
+    file = File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")
+    release = File.join(@dir, "release")
+    @env["RELEASE"] = release
+    script = 'while ! test -f "$RELEASE"; do sleep 0.05; done'
+    pid = Process.spawn(@env, TOOL, "_child", SESSION, THREAD, "test-1", "--", "/bin/sh", "-c", script)
+    begin
+      Timeout.timeout(5) do
+        sleep 0.05 until File.file?(file) && JSON.parse(File.read(file))["progress"] == 40
+      end
+      assert_equal "working", JSON.parse(File.read(file))["state"]
+    ensure
+      File.write(release, "")
+      Process.wait(pid)
+    end
+    assert_nil JSON.parse(File.read(file))["progress"]
+  end
+
   def test_exit_without_program_status
     _, _, status = child("/bin/sh", "-c", "exit 17")
     assert_equal 17, status.exitstatus
     assert_equal ["error exit=17"], notifications
+    # A late launcher cannot overwrite the terminal status of a fast child.
+    stub("rex", <<~'SH')
+      case "$1" in
+        session) echo '{"session_id":"session:22222222-2222-7222-8222-222222222222"}' ;;
+        run) echo "{\"block_ids\":[\"$REX_BLOCK\"]}" ;;
+        block) echo "$REX_BLOCK" ;;
+      esac
+    SH
+    assert invoke("notify", "test-1", "--", "/bin/sh", "-c", "exit 17").last.success?
+    row = JSON.parse(invoke("ls", "--json").first).first
+    assert_equal ["error", 17, false], row.values_at("state", "exit_code", "live")
+    refute invoke("report", "late report").last.success?
+  end
+
+  def test_running_child_can_report_without_parent_environment
+    script = <<~'SH'
+      unset CODEX_THREAD_ID
+      export SNAPSHOT="{\"child\":{\"pid\":$PPID}}"
+      "$1" report "tests passed"
+    SH
+    _, err, status = child("/bin/sh", "-c", script, "test", TOOL)
+    assert status.success?, err
+    messages = File.read(@env["LOG"])
+    assert_includes messages, "#{THREAD} [coderex report]"
+    assert_includes messages, '"text":"tests passed"'
+    assert_includes messages, "state=done exit=0"
   end
 
   def test_success_without_program_status

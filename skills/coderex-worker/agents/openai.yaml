@@ -1,0 +1,4 @@
+interface:
+  display_name: "Coderex Worker"
+  short_description: "Rex の子タブで依頼された作業を進め、親 Codex に結果を報告する"
+  default_prompt: "$coderex-worker として受け取った依頼の範囲で作業し、検証結果を親に報告してください。"
