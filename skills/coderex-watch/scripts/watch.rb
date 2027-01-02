@@ -128,16 +128,29 @@ end
 
 def view(tool, seconds)
   STDOUT.sync = true
-  color = STDOUT.tty? && ENV["TERM"] != "dumb" && !ENV.key?("NO_COLOR")
+  tty = STDOUT.tty?
+  color = tty && ENV["TERM"] != "dumb" && !ENV.key?("NO_COLOR")
   reset = color ? "\e[0m" : ""
   print "\e[?1049h", reset
-  loop do
-    jobs = current_jobs(tool)
-    rows, columns = STDOUT.tty? ? STDOUT.winsize : [0, 0]
-    display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns, color: color)
-    lines = display.lines(jobs, seconds)
-    print "\e[H\e[2J\e[?7l", lines.join("\n"), reset, "\e[?7h"
-    sleep seconds
+  IO.pipe do |resized, wake|
+    # Wake the wait even if WINCH arrives between drawing and entering select.
+    previous = Signal.trap("WINCH") { wake.write_nonblock(".", exception: false) } if tty
+    loop do
+      jobs = current_jobs(tool)
+      fetched_at = Time.now
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+      loop do
+        rows, columns = tty ? STDOUT.winsize : [0, 0]
+        display = WatchDisplay.new(rows.zero? ? 24 : rows, columns.zero? ? 80 : columns, color: color)
+        lines = display.lines(jobs, seconds, fetched_at)
+        print "\e[H\e[2J\e[?7l", lines.join("\n"), reset, "\e[?7h"
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        break unless remaining.positive? && IO.select([resized], nil, nil, remaining)
+        resized.read_nonblock(4096) # Coalesce a burst of resize events.
+      end
+    end
+  ensure
+    Signal.trap("WINCH", previous) if previous
   end
 rescue Interrupt
   # Ctrl-C closes the foreground view.

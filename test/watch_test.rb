@@ -303,27 +303,73 @@ class WatchTest < Minitest::Test
     refute_match(/PRIVATE|\e/, lines.join)
   end
 
-  def terminal(rows, columns, env = {})
+  def read_frame(master)
+    raw = +"".b
+    raw << master.readpartial(8192) until raw.include?("\e[?7h")
+    raw.force_encoding("UTF-8")
+  end
+
+  def terminal(rows, columns, env = {}, *interval)
     PTY.open do |master, slave|
       slave.winsize = [rows, columns]
-      pid = Process.spawn(@env.merge("TERM" => "xterm-256color").merge(env), RbConfig.ruby, SCRIPT, "--view", @tool,
+      pid = Process.spawn(@env.merge("TERM" => "xterm-256color").merge(env), RbConfig.ruby, SCRIPT, "--view", @tool, *interval,
                           unsetenv_others: true, chdir: @cwd, in: slave, out: slave, err: "#{@dir}/err")
       slave.close
-      raw = +"".b
-      Timeout.timeout(5) do
-        raw << master.readpartial(8192) until raw.include?("\e[?7h")
+      raw = nil
+      Timeout.timeout(6) do
+        raw = read_frame(master)
+        yield master, pid, raw if block_given?
         Process.kill("INT", pid)
         raw << master.readpartial(8192) until raw.include?("\e[?1049l")
         status = Process.wait2(pid).last
         pid = nil
         assert status.success?, File.read("#{@dir}/err")
       end
-      raw.force_encoding("UTF-8")
+      raw
     ensure
       if pid
         Process.kill("KILL", pid)
         Process.wait(pid)
       end
+    end
+  end
+
+  def test_resize_redraws_cached_jobs_without_postponing_the_next_fetch
+    jobs = [job("api", "working", summary: "確認中の項目は全部で五つ", summary_at: Time.now.to_i)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    raw = terminal(14, 80, { "NO_COLOR" => "1" }, "3") do |master, pid, first|
+      start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      assert_includes first, "確認中の項目は全部で五つ"
+      File.write("#{@dir}/jobs", "[]")
+      assert_nil IO.select([master], nil, nil, 1.5)
+      master.winsize = [5, 32]
+      Process.kill("WINCH", pid) # The isolated PTY is not the child's controlling terminal.
+      assert IO.select([master], nil, nil, 1), "no immediate redraw"
+      small = read_frame(master)
+      assert_includes small, first[/\d\d:\d\d:\d\d/]
+      assert_includes small, "担当 状態"
+      assert_includes small, "確認中の項…"
+      refute_match(/\e\[[\d;]*m/, small)
+      assert_equal 1, log("calls").size
+
+      assert_includes read_frame(master), "担当 0件"
+      assert_in_delta 3, Process.clock_gettime(Process::CLOCK_MONOTONIC) - start, 1
+      assert_equal 2, log("calls").size
+    end
+    assert raw.end_with?("\e[?7h\e[?1049l")
+    assert File.zero?("#{@cwd}/my state/watch/#{THREAD}")
+  end
+
+  def test_resize_keeps_an_unsuccessful_fetch_until_the_next_interval
+    File.write("#{@dir}/fail", "")
+    terminal(14, 80) do |master, pid, _|
+      File.delete("#{@dir}/fail")
+      master.winsize = [4, 32]
+      Process.kill("WINCH", pid)
+      small = read_frame(master)
+      assert_includes small, "\e[31m取得失敗\e[0m"
+      refute_includes small, "0件"
+      assert_equal 1, log("calls").size
     end
   end
 
