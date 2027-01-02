@@ -100,11 +100,16 @@ class Reporter
     warn "coderex notify: queue failed for #{@thread}: #{msg}"
   end
 
+  def started(pid)
+    @tasks.update(@block, { "codex_pid" => pid }) if @program == "codex"
+  end
+
   def remember_thread
     return unless @program == "codex"
-    id = resume_id(@block)
-    return if !id || id == @thread
     job = @tasks.lookup(@block)
+    return unless job["supervisor_pid"] == Process.pid && job["exit_code"].nil?
+    id = resume_id(job)
+    return unless id && @tasks.supervised?(job)
     @tasks.update(@block, { "child_thread" => id }) unless job["child_thread"]
   rescue StandardError
     # Some Rex versions do not expose resume records for wrapped programs.
@@ -208,6 +213,7 @@ def supervise(session, reporter, command)
   stream = IO.popen([rex_path, "events", "-s", session, "--json"], err: File::NULL, pgroup: true)
   program = command.shift
   pid = Process.spawn([program, program], *command)
+  reporter.started(pid)
   # Ctrl-C belongs to the foreground command. Still reap it and report its status.
   trap("INT") {}
   status = follow(pid, stream, reporter)

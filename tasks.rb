@@ -136,21 +136,38 @@ class Tasks
   end
 end
 
-# Only extract the UUID from an actual Codex resume record. Never execute
-# a command from the terminal or copy its options into the registry.
-def resume_id(block)
-  records = rex_json(["block", "call", "-b", block, "program_resume_records"])["records"]
-  return nil unless records
-  records.each do |r|
-    next unless r["chosen"] && r["program"] == "codex" && r["trusted"] != false
-    command = r["command"]
-    next unless command && File.basename(command[0].to_s) == "codex"
-    return command[2] if command[1] == "resume" && UUID.match?(command[2].to_s)
+# Absence permits send to use an already known ID. A contradictory or
+# unverifiable selection must never silently fall back to a saved ID.
+def resume_id(job)
+  begin
+    result = rex_json(["block", "call", "-b", job["block_id"], "program_resume_records"])
+  rescue RuntimeError
+    # Older versions of Rex have no such method.
+    return nil
   end
-  nil
-rescue RuntimeError
-  # Older Rex versions can lack this method; use a registered ID if available.
-  nil
+  records = result.fetch("records", [])
+  raise "invalid Rex resume records" unless records.is_a?(Array)
+  choices = records.select { |r| r["chosen"] }
+  return nil if choices.empty?
+  raise "ambiguous Rex resume records" unless choices.size == 1
+  record = choices.first
+  unless record["chosen"] == true && record["trusted"] == true && !record["untrusted_reason"] &&
+         record["program"] == "codex"
+    raise "untrusted Codex resume record"
+  end
+  owner = record.dig("owner", "pid")
+  unless owner.is_a?(Integer) && owner > 0 && (!job["codex_pid"] || owner == job["codex_pid"])
+    raise "wrong Codex resume owner"
+  end
+  command = record["command"]
+  unless command.is_a?(Array) && command.size == 3 && File.basename(command[0]) == "codex" &&
+         command[1] == "resume" && UUID.match?(command[2])
+    raise "invalid Codex resume command"
+  end
+  id = command[2]
+  raise "Codex thread changed" if job["child_thread"] && job["child_thread"] != id
+  raise "cannot target parent thread" if job["parent_thread"] == id
+  id
 end
 
 def print_tasks(jobs, json)
@@ -213,8 +230,7 @@ def send_task(tasks, job, text)
   process = rex_json(["block", "call", "-b", block, "process"])
   foreground = process["foreground"]
   abort "child process is not active" unless foreground && %w[codex coderex].include?(foreground["name"])
-  id = resume_id(block)
-  abort "Codex thread changed" if id && job["child_thread"] && id != job["child_thread"]
+  id = resume_id(job)
   id ||= job["child_thread"]
   abort "unknown child thread (run coderex register in the child)" unless id
   abort "cannot send to parent" if id == job["parent_thread"]

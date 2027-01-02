@@ -27,7 +27,7 @@ class CommandsTest < Minitest::Test
       "SESSION" => SESSION, "NEW_BLOCK" => BLOCK,
       "BLOCKS" => [BLOCK, OTHER].join("\n"),
       "RECORDS" => JSON.generate(records: [{ program: "codex", owner: { pid: 123, name: "codex" },
-                                             chosen: true, command: ["codex", "resume", CHILD] }]),
+                                             chosen: true, trusted: true, command: ["codex", "resume", CHILD] }]),
       "PROCESS" => '{"child":{"name":"coderex","pid":100},"foreground":{"name":"codex","pid":123}}'
     }
     stub("rex", <<~'SH')
@@ -157,6 +157,30 @@ class CommandsTest < Minitest::Test
     @env.update("BLOCKS" => "", "NEW_BLOCK" => OTHER)
     cli("resume", BLOCK)
     assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
+  end
+
+  def test_send_never_uses_a_conflicting_or_untrusted_selection
+    seed("resume", CHILD)
+    record = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    job = JSON.parse(File.read(record)).merge("supervisor_pid" => 100, "codex_pid" => 123)
+    before = JSON.generate(job)
+    File.write(record, before)
+    valid = JSON.parse(@env["RECORDS"]).fetch("records").first
+    [
+      [valid.except("trusted")], [valid.merge("trusted" => false)], [valid.merge("trusted" => "true")],
+      [valid.merge("untrusted_reason" => "wrapped")], [valid.merge("chosen" => 1)],
+      [valid.merge("owner" => { pid: 999 })], [valid.except("owner")],
+      [valid.merge("command" => ["codex", "resume", CHILD, "--extra"])],
+      [valid.merge("program" => "other")], [valid, valid], [valid, valid.merge("trusted" => false)]
+    ].each do |records|
+      @env["RECORDS"] = JSON.generate(records: records)
+      cli("send", BLOCK, "do not deliver", ok: false)
+      assert_equal before, File.read(record)
+    end
+    assert_empty log("queue")
+    @env["RECORDS"] = JSON.generate(records: [valid.merge("chosen" => false), valid])
+    cli("send", BLOCK, "only the selected record")
+    assert_equal [CHILD, "only the selected record"], log("queue")
   end
 
   def test_legacy_record_keeps_completion_notifications_and_literal_argv
