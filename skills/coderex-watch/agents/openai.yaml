@@ -1,0 +1,4 @@
+interface:
+  display_name: "Coderex Watch"
+  short_description: "親 Codex の担当一覧を専用の Rex タブで定期更新する"
+  default_prompt: "$coderex-watch でこの親の担当状況を毎分更新する Rex タブを開いてください。"

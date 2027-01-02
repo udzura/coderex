@@ -23,13 +23,14 @@ make test
 
 委譲方法はユーザーの指定を優先します。Rex が使えない場合は親が状況を伝えます。組み込みサブエージェントへの自動切り替えは行いません。
 
-ビルド後、リポジトリのルートで次のスキルを登録します。委譲と日報の PR 集計に使うスクリプトには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
+ビルド後、リポジトリのルートで次のスキルを登録します。委譲、定期サマリ、日報の PR 集計に使うスクリプトには Ruby が必要です。実行ファイルは PATH または `~/ghq/github.com/udzura/coderex/coderex` に置きます。
 
 ```sh
 skills="${CODEX_HOME:-$HOME/.codex}/skills"
 mkdir -p "$skills"
 ln -s "$PWD/skills/chief-of-staff" "$skills/"
 ln -s "$PWD/skills/coderex-worker" "$skills/"
+ln -s "$PWD/skills/coderex-watch" "$skills/"
 ln -s "$PWD/skills/coderex-daily-report" "$skills/"
 ```
 
@@ -39,6 +40,8 @@ Rex 内で新しく開いた Codex の会話に、次のように依頼します
 $chief-of-staff このリポジトリの差分と導入手順のレビューを別々の子に依頼して。
 どちらも読み取りのみ。判断が必要な点と検証結果をまとめてください。
 ```
+
+親の会話で「[`$coderex-watch`](skills/coderex-watch/SKILL.md) で定期サマリのタブを開いて」と頼むと、フォーカスを保ったまま専用タブが開きます。この親の担当状況を既定で60秒ごとに更新します。「30秒ごと」のように指定もできます。表示中のモデル利用や親への通知はありません。専用タブで Ctrl-C を押すか、タブを閉じると終了します。
 
 同じ会話で、日付をまたいだ作業を [`$coderex-daily-report`](skills/coderex-daily-report/SKILL.md) で一本の日報にまとめることもできます。
 
