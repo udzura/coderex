@@ -389,6 +389,36 @@ class WatchTest < Minitest::Test
     assert_equal " " * 19 + "語CB👨‍👩‍👦確認…", rows[5]
   end
 
+  def test_short_ascii_runs_move_together_on_an_eighty_column_terminal
+    prefix = "試験" * 13 # Each ASCII token starts in the last available cell.
+    long_id = "abcd" * 10
+    jobs = [job("api", "idle", summary: "#{prefix}A残り42件", summary_at: Time.now.to_i),
+            job("ui", "idle", summary: "#{prefix}demo a1b2c3d", summary_at: Time.now.to_i),
+            job("db", "idle", summary: "#{prefix}data #{long_id}", summary_at: Time.now.to_i)]
+    File.write("#{@dir}/jobs", JSON.generate(jobs))
+    frame = terminal(13, 80, "NO_COLOR" => "1").split("\e[?7h").first
+    assert_match(/A残り\r?\n {21}42件/, frame)
+    assert_match(/demo \r?\n {21}a1b2c3d/, frame)
+    assert_match(/data a\r?\n {21}#{long_id[1..]}/, frame)
+    refute_includes frame, "…"
+  end
+
+  def test_narrow_wrap_keeps_graphemes_and_does_not_introduce_truncation
+    # Each line has 12 cells. Only move a token if the second line can show it.
+    [
+      ["確認中の値", "AB12👩🏽‍💻e\u0301完了"],
+      ["確認中の値AB", "12作業を完了"],
+      ["確認中abcdef", "0123456789"],
+      ["確認中の値", "AB12試験試…", "確認中の値AB12" + "試験" * 4],
+      ["確認中abcdef", "0123456789…", "確認中abcdef0123456789XYZ"]
+    ].each do |first, second, text|
+      jobs = [job("api", "working", summary: text || first + second, summary_at: Time.now.to_i)]
+      rows = WatchDisplay.new(13, 32).lines(JSON.parse(JSON.generate(jobs)), 60).drop(3)
+      assert rows.first.end_with?(first), rows.inspect
+      assert_equal " " * 19 + second, rows.last
+    end
+  end
+
   def test_height_never_splits_a_session_when_one_line_remains
     jobs = 14.times.map do |i|
       state = i.zero? ? "blocked" : i < 3 ? "working" : "idle"
