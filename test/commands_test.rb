@@ -7,6 +7,7 @@ require "open3"
 require "rbconfig"
 require "shellwords"
 require "tmpdir"
+require "timeout"
 
 class CommandsTest < Minitest::Test
   TOOL = File.expand_path("../coderex", __dir__)
@@ -18,6 +19,7 @@ class CommandsTest < Minitest::Test
 
   def setup
     @dir = Dir.mktmpdir("coderex-cli")
+    @workers = {}
     @cwd = File.join(@dir, "checkout with spaces")
     Dir.mkdir(@cwd)
     @env = {
@@ -27,15 +29,20 @@ class CommandsTest < Minitest::Test
       "SESSION" => SESSION, "NEW_BLOCK" => BLOCK,
       "BLOCKS" => [BLOCK, OTHER].join("\n"),
       "RECORDS" => JSON.generate(records: [{ program: "codex", owner: { pid: 123, name: "codex" },
-                                             chosen: true, command: ["codex", "resume", CHILD] }]),
+                                             chosen: true, trusted: true, command: ["codex", "resume", CHILD] }]),
       "PROCESS" => '{"child":{"name":"coderex","pid":100},"foreground":{"name":"codex","pid":123}}'
     }
     stub("rex", <<~'SH')
       case "$1 $2" in
         "session inspect") echo "{\"session_id\":\"$SESSION\"}" ;;
         "run "*) printf '%s\0' "$@" >> "$HOME/run"; echo "{\"block_ids\":[\"$NEW_BLOCK\"]}" ;;
+        "events "*) exec /bin/sleep 60 ;;
         "block ls") test "$*" = "block ls -A -q --short=false" || exit 53; echo "$BLOCKS" ;;
         "block call")
+          if test "$5" = process && test -n "$EXIT_DURING_CHECK"; then
+            /bin/cp "$EXIT_DURING_CHECK" "$CODEREX_STATE_DIR/$4.json"
+          fi
+          if test -f "$HOME/$4.$5"; then exec /bin/cat "$HOME/$4.$5"; fi
           case "$*" in
             *program_resume_records*) echo "$RECORDS" ;;
             *program_status*) echo '{"records":[{"state":"working"}]}' ;;
@@ -47,6 +54,12 @@ class CommandsTest < Minitest::Test
       esac
     SH
     stub("codex", <<~'SH')
+      if test "$1" != queue; then
+        printf '%s\0' "$@" > "$HOME/$REX_BLOCK.argv"
+        printf '{"child":{"pid":%s},"foreground":{"name":"codex","pid":%s}}' "$PPID" "$$" > "$HOME/$REX_BLOCK.process"
+        while ! test -f "$HOME/$REX_BLOCK.stop"; do /bin/sleep 0.05; done
+        exit 0
+      fi
       test "$1" = queue && test "$2" = --thread || exit 56
       case "$4" in
         --message) body=$5 ;;
@@ -64,7 +77,56 @@ class CommandsTest < Minitest::Test
   end
 
   def teardown
+    @workers.keys.each { |block| stop_worker(block) }
     FileUtils.remove_entry(@dir)
+  end
+
+  def stop_worker(block)
+    File.write(File.join(@dir, "#{block}.stop"), "")
+    pid = @workers.delete(block)
+    _, status = Timeout.timeout(5) { Process.wait2(pid) }
+    assert status.success?, File.read(File.join(@dir, "#{block}.err"))
+  end
+
+  def job_path(block)
+    File.join(@env.fetch("CODEREX_STATE_DIR"), "#{block}.json")
+  end
+
+  def state_snapshot
+    dir = @env.fetch("CODEREX_STATE_DIR")
+    Dir.glob("#{dir}/**/*", File::FNM_DOTMATCH).select { |f| File.file?(f) }.to_h do |file|
+      [file, [File.binread(file), File.mtime(file)]]
+    end
+  end
+
+  def reject_worker
+    before = state_snapshot
+    cli("register", ok: false)
+    cli("report", "must not queue", ok: false)
+    assert_equal before, state_snapshot
+    assert_empty log("queue")
+  end
+
+  def reply(block, method, payload)
+    file = File.join(@dir, "#{block}.#{method}")
+    File.write(file + ".tmp", JSON.generate(payload))
+    File.rename(file + ".tmp", file)
+  end
+
+  # Run the real supervisor with an isolated terminal process. The test
+  # client keeps its daemon's original REX_BLOCK, just as a tool call would.
+  def start_worker(block = BLOCK, parent: PARENT, thread: CHILD, command: ["codex"], ready: true)
+    reply(block, "program_resume_records", records: [])
+    @workers[block] = Process.spawn(@env.merge("REX_BLOCK" => block), TOOL,
+      "_child", SESSION, parent, "review", "--no-done", "--", *command,
+      chdir: @cwd, unsetenv_others: true, err: File.join(@dir, "#{block}.err"))
+    file = File.join(@dir, "#{block}.process")
+    Timeout.timeout(5) { sleep 0.01 until File.size?(file) }
+    owner = JSON.parse(File.read(file)).fetch("foreground")
+    record = { program: "codex", chosen: true, trusted: true, owner: owner,
+               command: ["codex", "resume", thread] }
+    reply(block, "program_resume_records", records: [record]) if ready
+    record
   end
 
   def cli(*args, stdin: "", ok: true)
@@ -159,6 +221,30 @@ class CommandsTest < Minitest::Test
     assert_equal ["review", "--no-done", "--", "codex", "resume", CHILD], log("run").last(6)
   end
 
+  def test_send_never_uses_a_conflicting_or_untrusted_selection
+    seed("resume", CHILD)
+    record = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
+    job = JSON.parse(File.read(record)).merge("supervisor_pid" => 100, "codex_pid" => 123)
+    before = JSON.generate(job)
+    File.write(record, before)
+    valid = JSON.parse(@env["RECORDS"]).fetch("records").first
+    [
+      [valid.except("trusted")], [valid.merge("trusted" => false)], [valid.merge("trusted" => "true")],
+      [valid.merge("untrusted_reason" => "wrapped")], [valid.merge("chosen" => 1)],
+      [valid.merge("owner" => { pid: 999 })], [valid.except("owner")],
+      [valid.merge("command" => ["codex", "resume", CHILD, "--extra"])],
+      [valid.merge("program" => "other")], [valid, valid], [valid, valid.merge("trusted" => false)]
+    ].each do |records|
+      @env["RECORDS"] = JSON.generate(records: records)
+      cli("send", BLOCK, "do not deliver", ok: false)
+      assert_equal before, File.read(record)
+    end
+    assert_empty log("queue")
+    @env["RECORDS"] = JSON.generate(records: [valid.merge("chosen" => false), valid])
+    cli("send", BLOCK, "only the selected record")
+    assert_equal [CHILD, "only the selected record"], log("queue")
+  end
+
   def test_legacy_record_keeps_completion_notifications_and_literal_argv
     seed("resume", CHILD)
     file = File.join(@env.fetch("CODEREX_STATE_DIR"), "#{BLOCK}.json")
@@ -212,8 +298,8 @@ class CommandsTest < Minitest::Test
   end
 
   def test_child_report_quotes_untrusted_text
-    seed("resume", CHILD)
-    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    start_worker(command: ["codex", "resume", CHILD])
+    @env["CODEX_THREAD_ID"] = CHILD
     text = "結果\n\"よろしく\"\e[31m"
     cli("report", "-", stdin: text)
     target, message = log("queue")
@@ -230,8 +316,10 @@ class CommandsTest < Minitest::Test
     cli("send", "review", "too early", ok: false)
     cli("send", "review", "-", stdin: " ", ok: false)
     assert_empty log("queue")
-    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    start_worker(command: ["codex", "a private prompt"])
+    @env["CODEX_THREAD_ID"] = CHILD
     cli("report", "a private report")
+    reply(BLOCK, "program_resume_records", records: [])
     @env["CODEX_THREAD_ID"] = PARENT
     cli("send", "review", "an additional request")
     assert_equal [CHILD, "an additional request"], log("queue").last(2)
@@ -240,20 +328,210 @@ class CommandsTest < Minitest::Test
     record = Dir[File.join(@env["CODEREX_STATE_DIR"], "*.json")].fetch(0)
     assert_equal 0o600, File.stat(record).mode & 0o777
     refute_match(/private prompt|private report|additional request/, File.read(record))
+    stop_worker(BLOCK)
     @env.update("BLOCKS" => '', "NEW_BLOCK" => OTHER)
     cli("resume", "review")
     assert_equal ["codex", "resume", CHILD], log("run").last(3)
   end
 
   def test_register_binds_the_child_without_queueing_a_message
-    seed("private prompt")
-    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD, "RECORDS" => '{"records":[]}')
+    start_worker(command: ["codex", "private prompt"])
+    @env["CODEX_THREAD_ID"] = CHILD
     2.times { assert_empty cli("register") }
     assert_empty log("queue")
     @env["CODEX_THREAD_ID"] = PARENT
     assert_equal CHILD, JSON.parse(cli("ls", "--json")).first.fetch("child_thread")
     cli("send", BLOCK, "follow up")
     assert_equal [CHILD, "follow up"], log("queue")
+  end
+
+  def test_shared_daemon_routes_nested_workers_by_conversation_even_with_the_same_name
+    nested = "77777777-7777-7777-8777-777777777777"
+    start_worker
+    start_worker(OTHER, parent: CHILD, thread: nested)
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    @env["CODEX_THREAD_ID"] = PARENT
+    seed # The launcher can return after the supervisor has registered.
+    cli("send", BLOCK, "parent to child")
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("send", OTHER, "child to grandchild")
+    cli("report", "child to parent")
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => nested)
+    cli("register")
+    cli("report", "grandchild to child")
+    queue = log("queue")
+    assert_equal [CHILD, "parent to child", nested, "child to grandchild"], queue.shift(4)
+    assert_equal [PARENT, CHILD], queue.each_slice(2).map(&:first)
+    assert_equal [[BLOCK, "child to parent"], [OTHER, "grandchild to child"]],
+                 queue.each_slice(2).map { |_, msg| JSON.parse(msg.lines.last).values_at("block_id", "text") }
+    state_snapshot.each_value { |raw, _| refute_match(/grandchild|child to parent|parent to child/, raw) }
+  end
+
+  def test_resume_publishes_only_the_new_block_without_replaying_the_request
+    start_worker(command: ["codex", "private first assignment"])
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    before = state_snapshot
+    stop_worker(BLOCK)
+    @env["CODEX_THREAD_ID"] = PARENT
+    @env["NEW_BLOCK"] = OTHER
+    cli("resume", BLOCK)
+    args = log("run")
+    command = args.drop(args.rindex("--") + 1)
+    assert_equal ["codex", "resume", CHILD], command
+    refute_includes args, "private first assignment"
+    # A stale hint left by a terminated supervisor is not a candidate.
+    before.each { |file, (data, _)| File.binwrite(file, data) unless File.exist?(file) }
+    start_worker(OTHER, command: command)
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    cli("report", "after resume")
+    cli("register")
+    cli("report", "still resumed")
+    assert_equal ["resume", CHILD], log("#{OTHER}.argv")
+    assert_equal [PARENT, PARENT], log("queue").each_slice(2).map(&:first)
+    log("queue").each_slice(2) { |_, msg| assert_equal OTHER, JSON.parse(msg.lines.last)["block_id"] }
+    assert_equal 0, JSON.parse(File.read(job_path(BLOCK)))["exit_code"]
+  end
+
+  def test_two_live_launches_of_one_thread_are_ambiguous_even_with_an_exact_environment_block
+    start_worker
+    start_worker(OTHER, parent: "77777777-7777-7777-8777-777777777777")
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    Timeout.timeout(5) do
+      sleep 0.02 until [BLOCK, OTHER].all? do |b|
+        JSON.parse(File.read(job_path(b))).values_at("child_thread", "state") == [CHILD, "working"]
+      end
+    end
+    reject_worker
+  end
+
+  def test_stale_launch_with_an_open_rex_block_cannot_reregister
+    start_worker
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    before = state_snapshot
+    stop_worker(BLOCK)
+    before.each { |file, (data, _)| File.binwrite(file, data) }
+    reply(BLOCK, "process", child: { pid: 1, name: "zsh" })
+    reject_worker
+  end
+
+  def test_no_search_of_unrelated_registrations_when_the_daemon_block_is_wrong
+    start_worker
+    File.write(job_path(OTHER), "unrelated job with corrupt metadata")
+    @env.update("REX_BLOCK" => OTHER, "CODEX_THREAD_ID" => CHILD)
+    cli("register")
+    cli("report", "only this conversation")
+    assert_equal PARENT, log("queue").first
+    assert_equal BLOCK, JSON.parse(log("queue").last.lines.last).fetch("block_id")
+    Dir.glob(File.join(@env.fetch("CODEREX_STATE_DIR"), "threads", CHILD, "*")).each do |file|
+      assert_equal 0o600, File.stat(file).mode & 0o777
+    end
+  end
+
+  def test_recheck_the_live_selection_and_supervisor_for_every_report
+    valid = start_worker
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    [
+      [], [valid.merge(chosen: false)], [valid.except(:trusted)], [valid.merge(trusted: false)],
+      [valid.merge(untrusted_reason: "wrapped")], [valid, valid], [valid, valid.merge(program: "other")],
+      [valid.merge(owner: { pid: 1 })], [valid.merge(command: ["codex", "resume", PARENT])],
+      [valid.merge(command: ["codex", "resume", "77777777-7777-7777-8777-777777777777"])],
+      [valid.merge(command: ["codex", "resume", nil])], [valid.merge(command: "not an argv")]
+    ].each do |records|
+      reply(BLOCK, "program_resume_records", records: records)
+      reject_worker
+    end
+    reply(BLOCK, "program_resume_records", records: [valid])
+    @env["BLOCKS"] = OTHER
+    reject_worker
+    @env["BLOCKS"] = BLOCK
+    reply(BLOCK, "process", child: { pid: 999 })
+    reject_worker
+    reply(BLOCK, "process", {})
+    reject_worker
+  end
+
+  def test_changed_registration_and_another_state_directory_cannot_redirect_a_worker
+    start_worker
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    file = job_path(BLOCK)
+    job = JSON.parse(File.read(file))
+    [{ parent_thread: CHILD }, { parent_thread: "77777777-7777-7777-8777-777777777777" },
+     { child_thread: nil }, { program: "sh" }, { supervisor_pid: nil }, { codex_pid: nil },
+     { exit_code: 0 }, { block_id: OTHER }].each do |changes|
+      File.write(file, JSON.generate(job.merge(changes.transform_keys(&:to_s))))
+      reject_worker
+    end
+    File.write(file, JSON.generate(job))
+    copy = File.join(@dir, "another-state")
+    FileUtils.cp_r(@env.fetch("CODEREX_STATE_DIR"), copy)
+    @env["CODEREX_STATE_DIR"] = copy
+    reject_worker
+  end
+
+  def test_missing_selection_cannot_bind_even_when_the_environment_block_matches
+    start_worker(ready: false)
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    Timeout.timeout(5) { sleep 0.02 until JSON.parse(File.read(job_path(BLOCK)))["state"] == "working" }
+    reject_worker
+    assert_nil JSON.parse(File.read(job_path(BLOCK)))["child_thread"]
+  end
+
+  def test_delayed_selection_after_untrusted_initial_snapshot
+    valid = start_worker(ready: false)
+    @env["CODEX_THREAD_ID"] = CHILD
+    reply(BLOCK, "program_resume_records", records: [valid.except(:trusted)])
+    Timeout.timeout(5) { sleep 0.02 until JSON.parse(File.read(job_path(BLOCK)))["state"] == "working" }
+    assert_nil JSON.parse(File.read(job_path(BLOCK)))["child_thread"]
+    reply(BLOCK, "program_resume_records", records: [valid])
+    cli("register")
+    assert_equal CHILD, JSON.parse(File.read(job_path(BLOCK)))["child_thread"]
+    assert_empty log("queue")
+  end
+
+  def test_exit_during_verification_prevents_delivery
+    start_worker
+    @env["CODEX_THREAD_ID"] = CHILD
+    cli("register")
+    job = JSON.parse(File.read(job_path(BLOCK)))
+    finished = JSON.generate(job.merge("exit_code" => 0))
+    @env["EXIT_DURING_CHECK"] = File.join(@dir, "finished")
+    File.write(@env["EXIT_DURING_CHECK"], finished)
+    cli("report", "late result", ok: false)
+    assert_equal finished, File.read(job_path(BLOCK))
+    assert_empty log("queue")
+  end
+
+  def test_daemon_pointing_at_a_plain_command_cannot_route_a_codex_report_through_it
+    cli("notify", "shell", "--", "sh")
+    start_worker(OTHER)
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    cli("report", "worker only")
+    assert_equal PARENT, log("queue").first
+    assert_equal OTHER, JSON.parse(log("queue").last.lines.last).fetch("block_id")
+  end
+
+  def test_a_plain_command_hint_is_insufficient_outside_the_supervised_process_group
+    cli("notify", "shell", "--", "sh")
+    file = job_path(BLOCK)
+    before = JSON.generate(JSON.parse(File.read(file)).merge("supervisor_pid" => Process.pid))
+    File.write(file, before)
+    @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD,
+                "CODEREX_COMMAND_LAUNCH" => "#{BLOCK}/#{CHILD}",
+                "PROCESS" => JSON.generate(child: { pid: Process.pid }))
+    [CHILD, nil].each do |id|
+      env = @env.merge("CODEX_THREAD_ID" => id)
+      _, err, status = Open3.capture3(env, TOOL, "report", "foreign report", pgroup: true,
+                                     unsetenv_others: true, chdir: @dir)
+      refute status.success?
+      assert_includes err, "not in the supervised command group"
+    end
+    assert_equal before, File.read(file)
+    assert_empty log("queue")
   end
 
   def test_register_rejects_invalid_identity_and_inactive_blocks
@@ -299,11 +577,13 @@ class CommandsTest < Minitest::Test
 
   def test_queue_failure_is_reported
     seed("resume", CHILD)
+    start_worker(command: ["codex", "resume", CHILD])
     stub("codex", "exit 1\n")
     cli("send", BLOCK, "question", ok: false)
     record = File.join(@env["CODEREX_STATE_DIR"], "#{BLOCK}.json")
     refute JSON.parse(File.read(record)).key?("pending_sends")
     @env.update("REX_BLOCK" => BLOCK, "CODEX_THREAD_ID" => CHILD)
+    cli("register")
     cli("report", "answer", ok: false)
   end
 

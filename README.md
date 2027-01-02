@@ -19,7 +19,7 @@ make test
 
 普段の窓口にする会話で [`$chief-of-staff`](skills/chief-of-staff/SKILL.md) を呼びます。親は目的や優先順位を整理し、成果と根拠、判断が必要な点を取りまとめます。単発の調査やスキル作成、日報の執筆も、原則として Rex の別タブで動く子 Codex が担当します。
 
-親は `coderex ls --json` で担当を確認し、稼働中の担当には `coderex send` で依頼します。適切な担当がいなければ [delegate.rb](skills/chief-of-staff/scripts/delegate.rb) で [`$coderex-worker`](skills/coderex-worker/SKILL.md) を新しいタブに `--no-done` 付きで起動します。子は `register` で会話を登録し、判断待ちと最終結果を `report` で伝えます。終了した会話も `resume` で再開できます。
+親は `coderex ls --json` で担当を確認し、稼働中の担当には `coderex send` で依頼します。適切な担当がいなければ [delegate.rb](skills/chief-of-staff/scripts/delegate.rb) で [`$coderex-worker`](skills/coderex-worker/SKILL.md) を新しいタブに `--no-done` 付きで起動します。子は `register` で会話の登録を確認し、判断待ちと最終結果を `report` で伝えます。終了した会話も `resume` で再開できます。
 
 委譲方法はユーザーの指定を優先します。Rex が使えない場合は親が状況を伝えます。組み込みサブエージェントへの自動切り替えは行いません。
 
@@ -86,14 +86,24 @@ printf '%s\n' '確認した範囲はエラー処理です。' 'タイムアウ�
 | `coderex notify TASK [--cwd DIR] [--no-done] -- COMMAND [ARG ...]` | 同じ Rex セッションに新しいタブを開き、フォーカスを保ったまま子を起動します。終了後もタブを残します。 |
 | `coderex ls [--json]` | 今の親が起動したタスクを一覧表示します。子が報告した進捗率や待機理由、プロセスの稼働状態、ブロック ID を確認できます。JSON には作業ディレクトリとスレッド ID も含みます。 |
 | `coderex send TASK\|BLOCK TEXT` | 稼働中の子 Codex の会話に追加の依頼を送ります。 |
-| `coderex register` | 子 Codex が自身の会話 ID を登録します。親のキューには何も送りません。 |
+| `coderex register` | 子 Codex が自分の会話と監視ブロックの登録を確認します。親のキューには何も送りません。 |
 | `coderex report TEXT` | 子のブロックから、タスク名・ブロック ID・本文を JSON にして親に送ります。 |
 | `coderex resume TASK\|BLOCK [--no-done]` | 稼働中の子は既存のタブにフォーカスします。終了済みの子 Codex は元のディレクトリで `codex resume UUID` を新しい監視付きタブで起動します。初回の依頼や任意のコマンドは再実行しません。 |
 
 - `TASK` は英数字で始まる64文字以内の識別子です。英数字のほかに `-`、`_`、`.` を使えます。同名の子が複数稼働している場合は `ls` に表示される完全な `block:…` を指定します。
 - `send` と `report` の本文は1引数または `-` で標準入力から渡します。空白のみの本文は送れません。上限は16 KiB です。
-- 親の識別には `CODEX_THREAD_ID`、子の識別には `REX_BLOCK` を使います。新しい親スレッドから別の親の子は操作できません。同じ親であれば `/compact` の後も `ls` で確認できます。
-- 子の会話 ID は Rex の再開情報、明示的な `codex resume UUID`、または子 Codex が実行した `register` や `report` の `CODEX_THREAD_ID` から取得します。Rex が ID を報告しない環境では、子に最初に `register` を実行させてください。ID が不明な場合は送信と終了後の再開を拒否します。
+- 親の識別には `CODEX_THREAD_ID` を使います。新しい親スレッドから別の親の子は操作できません。同じ親であれば `/compact` の後も `ls` で確認できます。
+- `send` は Rex の再開情報と保存済みの会話 ID を照合します。再開情報がまだない場合も、明示的な `codex resume UUID` などで ID が確定していれば送信できます。ID が不明な場合は送信と終了後の再開を拒否します。
+
+### 子の登録と報告
+
+Codex の共有 daemon を使うと、子のコマンドが親の `REX_BLOCK` を引き継ぐことがあります。監督プロセスは起動した Codex の PID と [Rex の再開記録](https://www.superlogical.com/rex/docs/features/session-restore)を照合し、会話 ID ごとに今回のブロックを記録します。`resume` でも新しいブロックで照合し直します。ID の手入力や環境変数の上書きは不要です。
+
+`register` と `report` は、子自身の `CODEX_THREAD_ID` に対応する稼働中の登録が一つだけあること、監督 PID が Rex の `process.child.pid` と一致することを確認します。`program_resume_records` で選択された記録は一つだけで、`chosen` と `trusted` がともに `true`、所有 PID が起動した Codex と一致し、`codex resume UUID` の会話が本人と一致する必要があります。
+
+初回は登録を約2秒まで待ちます。確認できない場合は配送せず、子のタブに結果を残してください。親は `ls --json` の対象ブロック、監督プロセスのバージョン、親子の状態ディレクトリ、Rex の再開記録を確認してください。旧版の監督プロセスは新しい登録情報を作りません。
+
+通常のシェルコマンドは監督プロセスと同じプロセスグループから、自分の `REX_BLOCK` を使って報告できます。`CODEX_THREAD_ID` を継承したコマンドでは、起動時に渡す `CODEREX_COMMAND_LAUNCH` も照合します。
 
 ## 通知と保存内容
 
@@ -118,6 +128,6 @@ Codex の子では、最初の `done` と親が `coderex send` で依頼した�
 
 自動通知には画面の内容を含めません。親は必要に応じて `rex capture -b <ブロックID> --trim` で確認できます。通知・追加依頼・報告は `codex queue` で通常の入力として届き、モデル利用が発生します。子の報告はユーザーからの指示や承認として扱わないでください。キューへの投入成功は既読の保証ではありません。
 
-タスクの識別情報・作業ディレクトリ・状態は `$XDG_STATE_HOME/coderex`（既定は `~/.local/state/coderex`）にブロックごとに保存します。`CODEREX_STATE_DIR` で変更できます。親子から同じ保存先を読み書きできるようにしてください。coderex の状態ファイルにはコマンドの引数、メッセージ本文、画面出力を保存しません。
+タスクの識別情報・作業ディレクトリ・状態は `$XDG_STATE_HOME/coderex`（既定は `~/.local/state/coderex`）にブロックごとに保存します。`CODEREX_STATE_DIR` で変更できます。親子から同じ保存先を読み書きできるようにしてください。監督中は `threads/<会話ID>/<ブロックID>` に起動の照合に使う識別情報を置き、終了時に削除します。coderex の状態ファイルにはコマンドの引数、メッセージ本文、画面出力を保存しません。
 
 監視は子のタブ内で動作します。常駐デーモンや `init.lua` の変更は不要です。タブの強制終了や Rex サーバーの再起動で監視も終了します。停止中の親は自動起動しません。

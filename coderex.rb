@@ -69,6 +69,8 @@ class Reporter
     @block = block
     @last = ""
     @notify_done = notify_done
+    @route = nil
+    @discovery_attempts = 0
     @done = DoneBackoff.new
   end
 
@@ -100,14 +102,28 @@ class Reporter
     warn "coderex notify: queue failed for #{@thread}: #{msg}"
   end
 
-  def remember_thread
+  def started(pid)
     return unless @program == "codex"
-    id = resume_id(@block)
-    return if !id || id == @thread
+    @codex_pid = pid
+    @tasks.update(@block, { "codex_pid" => pid })
+  end
+
+  def remember_thread
+    return unless @program == "codex" && !@route
+    @discovery_attempts += 1
     job = @tasks.lookup(@block)
-    @tasks.update(@block, { "child_thread" => id }) unless job["child_thread"]
+    return unless job["supervisor_pid"] == Process.pid && job["codex_pid"] == @codex_pid &&
+                  job["parent_thread"] == @thread && job["program"] == @program &&
+                  job["task"] == @task && job["exit_code"].nil?
+    id = resume_id(job)
+    return unless id && @tasks.supervised?(job)
+    @route = @tasks.publish(job, id)
   rescue StandardError
     # Some Rex versions do not expose resume records for wrapped programs.
+  end
+
+  def retry_discovery
+    remember_thread if @discovery_attempts < 4
   end
 
   def record(status)
@@ -166,6 +182,7 @@ class Reporter
     failed = code != 0 || @state == "error" || @last == "error"
     state = failed ? "error" : "done"
     @tasks.update(@block, { "state" => state, "exit_code" => code, "kind" => nil, "progress" => nil })
+    File.delete(@route) if @route && File.file?(@route)
     return if @last == "error" || (@last == "done" && code == 0)
     notify(state, " exit=#{code}")
   end
@@ -182,6 +199,8 @@ def follow(pid, stream, reporter)
     elsif initial
       reporter.snapshot
       initial = false
+    else
+      reporter.retry_discovery
     end
     if Process.waitpid(pid, Process::WNOHANG)
       status = $?
@@ -207,7 +226,16 @@ end
 def supervise(session, reporter, command)
   stream = IO.popen([rex_path, "events", "-s", session, "--json"], err: File::NULL, pgroup: true)
   program = command.shift
-  pid = Process.spawn([program, program], *command)
+  # A plain command can inherit a thread ID too. Keep that case distinct
+  # from a Codex tool call, whose environment may belong to another pane.
+  inherited = ENV["CODEX_THREAD_ID"].to_s
+  if File.basename(program) != "codex" && UUID.match?(inherited)
+    env = { "CODEREX_COMMAND_LAUNCH" => "#{ENV['REX_BLOCK']}/#{inherited}" }
+    pid = Process.spawn(env, [program, program], *command)
+  else
+    pid = Process.spawn([program, program], *command)
+  end
+  reporter.started(pid)
   # Ctrl-C belongs to the foreground command. Still reap it and report its status.
   trap("INT") {}
   status = follow(pid, stream, reporter)
@@ -232,14 +260,19 @@ def main(args)
     puts USAGE
     return
   end
-  abort USAGE unless %w[notify ls send register report resume _child].include?(mode)
+  abort USAGE unless %w[notify ls send register report resume _child _worker_identity].include?(mode)
   tasks = Tasks.new
+  if mode == "_worker_identity"
+    abort USAGE unless args.empty?
+    job = tasks.reporting_job(ENV["CODEX_THREAD_ID"].to_s)
+    puts JSON.generate({ "task" => job["task"], "session_id" => job["session_id"], "block_id" => job["block_id"] })
+    return
+  end
   block = ENV["REX_BLOCK"].to_s
   abort "run inside Rex" unless block.start_with?("block:") && UUID.match?(block.delete_prefix("block:"))
   if mode == "register"
     abort USAGE unless args.empty?
-    job = reporting_task(tasks, block)
-    abort "not a Codex task" unless job["program"] == "codex"
+    tasks.reporting_job(ENV["CODEX_THREAD_ID"].to_s)
     return
   end
   return report(tasks, block, message_arg(args)) if mode == "report"
