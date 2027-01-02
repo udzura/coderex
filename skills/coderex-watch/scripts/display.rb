@@ -34,11 +34,15 @@ class WatchDisplay
 
     @age_width = @width < 40 ? 4 : 6
     labels = task_labels(jobs)
-    entries = order.flat_map do |state|
-      groups[state].sort_by { |job| job["task"] }.map do |job|
-        row(job, labels.fetch(job), state, now.to_i)
+    entries = groups.flat_map do |state, members|
+      members.map do |job|
+        text = milestone(job, now.to_i)
+        at = text ? job["summary_at"] : job["updated_at"]
+        active = job["live"] && %w[working running starting].include?(job["state"])
+        key = [active ? 0 : 1, -at, job["task"], job["block_id"]]
+        [key, row(job, labels.fetch(job), state, text, elapsed(now.to_i - at))]
       end
-    end
+    end.sort_by(&:first).map(&:last)
     heading = clip(columns("担当", "状態", "経過") + "現況")
     count = entries.sum(&:size)
     return [lines.last] + entries.flatten(1) if @height == 3 && count == 2
@@ -222,9 +226,7 @@ class WatchDisplay
     fields.map { |text, width| text.ljust(width - text.count("^ -~")) }.join(" ") + " "
   end
 
-  def row(job, name, state, now)
-    text = milestone(job, now)
-    age = elapsed(now - (text ? job["summary_at"] : job["updated_at"]))
+  def row(job, name, state, text, age)
     label = state
     kind = KINDS[job["kind"]] if state == "判断待ち"
     label = "#{kind}待ち" if kind

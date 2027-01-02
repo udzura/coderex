@@ -268,6 +268,47 @@ class WatchTest < Minitest::Test
     refute_match(/PRIVATE|exit=0|exit=31|#{THREAD}/, text)
   end
 
+  def test_active_jobs_first_then_each_group_by_unrounded_display_age
+    now = 10_000
+    jobs = [
+      job("api", "working", updated_at: now - 1, summary: "確認中", summary_at: now - 175),
+      job("db", "done", updated_at: now - 1, summary: "完了", summary_at: now - 40),
+      job("old", "working", false, updated_at: now - 6),
+      job("cli", "starting", updated_at: now - 123),
+      job("ask", "blocked", updated_at: now - 9, summary: "PRIVATE", summary_at: now - 2, first_turn: "failed"),
+      job("web", "running", updated_at: now - 3, summary: "準備中", summary_at: now - 121, first_turn: "waiting"),
+      job("bad", "error", updated_at: now - 8, summary: "\e[31mPRIVATE", summary_at: now - 1),
+      job("ui", "idle", updated_at: now - 5)
+    ]
+    lines = WatchDisplay.new(14, 80).lines(JSON.parse(JSON.generate(jobs)), 60, Time.at(now))
+    rows = lines.drop(3)
+    assert_equal %w[web cli api ui old bad ask db], rows.map { |row| row.split.first }
+    assert_equal 3, rows.first(3).grep(/2分/).size
+    assert_includes rows.first, "仮 準備中"
+    assert_match(/old +非稼働 +6秒/, rows[4])
+    refute_includes lines.join, "PRIVATE"
+  end
+
+  def test_same_timestamp_uses_task_then_full_block_id_across_pages
+    jobs = [
+      job("zzz", "blocked", block_id: STALE),
+      job("ops", "done"),
+      job("api", "error", block_id: PARENT.sub(/.{6}\z/, "000000")),
+      job("api", "idle", block_id: STALE.sub(/.{6}\z/, "ffffff")),
+      job("aaa", "done", block_id: VIEW)
+    ]
+    jobs.each { |job| job[:updated_at] = 900 }
+    jobs = JSON.parse(JSON.generate(jobs))
+    display = WatchDisplay.new(6, 80)
+    pages = 3.times.map { |page| display.lines(jobs, 60, Time.at(1000), page: page) }
+    assert_equal 3, display.page_count
+    assert_match(/^aaa /, pages[0][3])
+    assert_match(/^api \(ffffff\)/, pages[0][4])
+    assert_match(/^api \(000000\)/, pages[1][3])
+    assert_match(/^ops /, pages[1][4])
+    assert_match(/^zzz /, pages[2][3])
+  end
+
   def test_milestones_are_per_block_and_use_their_own_timestamp
     old = { summary: "境界値を確認", summary_at: Time.now.to_i - 90_000 }
     jobs = [job("api", "done", **old, first_turn: "queued"), job("db", "idle", **old, first_turn: "registered"),
@@ -376,8 +417,9 @@ class WatchTest < Minitest::Test
   def test_only_long_milestones_wrap_and_only_overflowing_second_lines_are_clipped
     first = "Aか\u3099👩🏽‍💻e\u0301🇯🇵!試" # 11 cells, leaving one cell before a wide glyph.
     second = "語CB👨‍👩‍👦確認中" # 12 cells.
+    at = Time.now.to_i - 130
     jobs = ["確認中の項目", nil, first + second, first + second + "!"].map.with_index do |text, i|
-      job("t#{i}", "idle", summary: text, summary_at: Time.now.to_i - 130)
+      job("t#{i}", "idle", summary: text, summary_at: at, updated_at: at)
     end
     rows = WatchDisplay.new(14, 32).lines(JSON.parse(JSON.generate(jobs)), 60).drop(3)
     assert_equal 6, rows.size
@@ -420,10 +462,11 @@ class WatchTest < Minitest::Test
   end
 
   def test_height_never_splits_a_session_when_one_line_remains
+    at = Time.now.to_i - 130
     jobs = 14.times.map do |i|
       state = i.zero? ? "blocked" : i < 3 ? "working" : "idle"
       text = i.zero? ? "確認待ち" : "長い現況の折り返しを確認しています。二行目も同じ欄に表示します。"
-      job("task%02d" % i, state, summary: text, summary_at: Time.now.to_i - 130)
+      job("task%02d" % i, state, summary: text, summary_at: at)
     end
     File.write("#{@dir}/jobs", JSON.generate(jobs))
     raw = terminal(14, 78)
@@ -438,8 +481,9 @@ class WatchTest < Minitest::Test
   end
 
   def test_page_keys_and_resize_reuse_the_same_snapshot_and_restore_the_terminal
+    at = Time.now.to_i - 60
     jobs = 14.times.map do |i|
-      job("task%02d" % i, i < 3 ? "working" : "idle", summary: "確認" * 18, summary_at: Time.now.to_i)
+      job("task%02d" % i, i < 3 ? "working" : "idle", summary: "確認" * 18, summary_at: at + i)
     end
     File.write("#{@dir}/jobs", JSON.generate(jobs))
     raw = terminal(14, 78, { "NO_COLOR" => "1" }) do |master, pid, first|
@@ -453,7 +497,8 @@ class WatchTest < Minitest::Test
       master.write("n")
       last = read_frame(master)
       assert_includes last, "3/3 n次 p前 ほか 10件"
-      assert_equal jobs.map { |j| j[:task] }, all + last.scan(/task\d+/)
+      expected = jobs.take(3).reverse + jobs.drop(3).reverse
+      assert_equal expected.map { |j| j[:task] }, all + last.scan(/task\d+/)
       master.write("p")
       assert_equal second, read_frame(master)
 
@@ -467,7 +512,7 @@ class WatchTest < Minitest::Test
       Process.kill("WINCH", pid)
       small = read_frame(master)
       assert_includes small, "1/14"
-      assert_match(/^ta~00 +作業中/, small)
+      assert_match(/^ta~02 +作業中/, small)
       refute_match(/\e\[[\d;]*m/, small)
       assert_equal 1, log("calls").size
     end
@@ -553,12 +598,12 @@ class WatchTest < Minitest::Test
       rows = raw.split("\e[?7l").last.split("\e[?7h").first.gsub(/\e\[\d+m/, "").lines(chomp: true).drop(3)
       rows.reject! { |line| line.start_with?(" ") }
       assert_equal 5, rows.map { |row| row.split.first }.uniq.size, rows.join("\n")
-      assert_match(/nam\S* +承認待ち +2分 +仮/, rows[0])
-      assert_match(/ski\S* +質問待ち +2分 +確/, rows[1])
-      assert_match(/loc\S* +認証待ち +2分 +確/, rows[2])
-      assert_match(/wat\S* +作業中 +2分 +確/, rows[3])
-      assert_match(/dev +異常終了 +2分 +exit=127/, rows[4])
-      assert_includes rows[4], "確認" if width >= 40
+      assert_match(/wat\S* +作業中 +2分 +確/, rows[0])
+      assert_match(/nam\S* +承認待ち +2分 +仮/, rows[1])
+      assert_match(/ski\S* +質問待ち +2分 +確/, rows[2])
+      assert_match(/dev +異常終了 +2分 +exit=127/, rows[3])
+      assert_match(/loc\S* +認証待ち +2分 +確/, rows[4])
+      assert_includes rows[3], "確認" if width >= 40
       rows.each { |row| assert_operator row.size + row.count("^ -~"), :<, width }
     end
   end
