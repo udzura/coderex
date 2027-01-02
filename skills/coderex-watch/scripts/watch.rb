@@ -29,9 +29,28 @@ def rex_path
   abort "rex not found"
 end
 
-# REX_BLOCK can belong to a shared daemon. A full block ID selects its
-# current session with -s, even if the user has switched tabs.
-def parent_block(rex)
+# Use the resume record only to locate this conversation. Never run its command.
+def parent_pid(record)
+  return unless record["chosen"] == true && record["program"] == "codex"
+  command = record["command"]
+  return unless command.is_a?(Array) && command.size == 3 && command.drop(1) == ["resume", THREAD]
+  path = command.first
+  return unless path.is_a?(String) && (path == "codex" || path.end_with?("/codex"))
+  owner = record["owner"]
+  return unless owner.is_a?(Hash) && owner["pid"].is_a?(Integer) && owner["pid"] > 0
+
+  if record.key?("trusted")
+    return unless record["trusted"] == true && !record["untrusted_reason"]
+    return if owner.key?("name") && owner["name"] != "codex"
+  else
+    # Rex 1.0.1 can omit trusted when it has no rule for a resumed Codex.
+    return unless record["untrusted_reason"] == "no_rule" && path.start_with?("/") && owner["name"] == "codex"
+  end
+  owner["pid"]
+end
+
+# A shared daemon's REX_BLOCK can point to a previous session or a closed tab.
+def parent_session(rex)
   blocks = output(rex, "block", "ls", "-A", "-q", "--short=false").split
   matches = blocks.select do |block|
     next unless /\Ablock:#{UUID}\z/.match?(block)
@@ -43,17 +62,16 @@ def parent_block(rex)
     next unless data.is_a?(Hash) && data["records"].is_a?(Array)
     chosen = data["records"].select { |record| record.is_a?(Hash) && record["chosen"] }
     next unless chosen.size == 1
-    record = chosen.first
-    command = record["command"]
-    next unless record["chosen"] == true && record["trusted"] == true && !record["untrusted_reason"] &&
-                record["program"] == "codex" && command.is_a?(Array) && command.size == 3 &&
-                command.first.is_a?(String) && File.basename(command.first) == "codex" && command.drop(1) == ["resume", THREAD]
-    pid = record.dig("owner", "pid")
+    pid = parent_pid(chosen.first)
+    next unless pid
     process = JSON.parse(output(rex, "block", "call", "-b", block, "process"))
-    pid.is_a?(Integer) && pid > 0 && process.dig("foreground", "pid") == pid
+    foreground = process["foreground"]
+    foreground.is_a?(Hash) && foreground["name"] == "codex" && pid.eql?(foreground["pid"])
   end
   abort "cannot identify a unique parent Codex in Rex" unless matches.size == 1
-  matches.first
+  session = JSON.parse(output(rex, "session", "inspect", matches.first, "--json"))["session_id"]
+  abort "cannot identify parent Rex session" unless /\Asession:#{UUID}\z/.match?(session)
+  session
 end
 
 def state_dir
@@ -72,8 +90,8 @@ end
 
 def launch(tool, seconds, lock)
   rex = rex_path
-  parent = parent_block(rex)
-  created = JSON.parse(output(rex, "run", "-s", parent, "--focus=false", "--shell=none", "--json",
+  session = parent_session(rex)
+  created = JSON.parse(output(rex, "run", "-s", session, "--focus=false", "--shell=none", "--json",
                               "--label", LABEL, "--cwd", Dir.pwd, "--env", "CODEX_THREAD_ID",
                               "--env", "CODEREX_STATE_DIR=#{state_dir}", "--env", "REX_BIN_DIR=#{File.dirname(rex)}",
                               "--", RbConfig.ruby, File.expand_path(__FILE__), "--view", tool, seconds.to_s))
@@ -86,7 +104,7 @@ def launch(tool, seconds, lock)
   end
   abort "cannot confirm startup. Check #{block} before retrying" unless File.read(lock) == block
   # --label names the block. Rename only the window returned by run.
-  unless system(rex, "window", "rename", "-s", parent, window, LABEL, out: File::NULL, err: File::NULL)
+  unless system(rex, "window", "rename", "-s", session, window, LABEL, out: File::NULL, err: File::NULL)
     warn "watch started but window rename failed"
   end
   puts "#{LABEL} #{block} (#{seconds}秒ごと)"

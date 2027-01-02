@@ -15,6 +15,7 @@ class WatchTest < Minitest::Test
   PARENT = "block:33333333-3333-7333-8333-333333333333"
   VIEW = "block:44444444-4444-7444-8444-444444444444"
   WINDOW = "window:55555555-5555-7555-8555-555555555555"
+  SESSION = "session:66666666-6666-7666-8666-666666666666"
 
   def setup
     @dir = File.realpath(Dir.mktmpdir("watch"))
@@ -23,9 +24,12 @@ class WatchTest < Minitest::Test
     @env = { "HOME" => @dir, "PATH" => @cwd, "LANG" => "en_US.UTF-8", "SECRET" => "PRIVATE",
              "REX_BIN_DIR" => "..", "CODEX_THREAD_ID" => THREAD, "REX_BLOCK" => STALE,
              "CODEREX_STATE_DIR" => "my state", "XDG_STATE_HOME" => "other state" }
+    @env["SESSION"] = SESSION
+    @env["PROCESS"] = JSON.generate(child: { name: "login" }, foreground: { name: "codex", pid: 123 })
     @tool = File.join(@dir, "fake coderex")
     @record = { program: "codex", chosen: true, trusted: true, owner: { pid: 123 },
                 command: ["/bin/codex", "resume", THREAD] }
+    @no_rule = @record.except(:trusted).merge(untrusted_reason: "no_rule", owner: { name: "codex", pid: 123 })
     records(PARENT => [@record], STALE => [@record.merge(command: ["codex", "resume", STALE.delete_prefix("block:")])])
     File.write("#{@dir}/created", JSON.generate(window_id: WINDOW, block_ids: [VIEW]))
     File.write("#{@dir}/jobs", "[]")
@@ -40,9 +44,10 @@ class WatchTest < Minitest::Test
         abort unless ARGV[2] == "-b"
         case ARGV[4]
         when "program_resume_records" then puts JSON.generate(records: blocks.fetch(ARGV[3]))
-        when "process" then puts JSON.generate(foreground: { pid: 123 })
+        when "process" then puts ENV.fetch("PROCESS")
         else abort
         end
+      when ["session", "inspect"] then puts JSON.generate(session_id: ENV.fetch("SESSION"))
       when ["run", "-s"] then puts File.read("#{__dir__}/created")
       when ["window", "rename"] then exit 0
       else abort "PRIVATE"
@@ -121,7 +126,8 @@ class WatchTest < Minitest::Test
           sleep 0.02
         end
       end
-      assert_equal PARENT, run[run.index("-s") + 1]
+      assert_includes log, ["session", "inspect", PARENT, "--json"]
+      assert_equal SESSION, run[run.index("-s") + 1]
       assert_equal @cwd, run[run.index("--cwd") + 1]
       assert_includes run, "--focus=false"
       assert_includes run, "--shell=none"
@@ -147,13 +153,52 @@ class WatchTest < Minitest::Test
     assert_equal [[%w[ls --json], @cwd, [THREAD, VIEW, "#{@cwd}/my state", @dir]]], log("calls")
     assert_includes reject_launch, "already"
     assert_equal 1, log.count { |args| args.first == "run" }
-    assert_equal [["window", "rename", "-s", PARENT, WINDOW, "coderex-watch"]],
-                 log.reject { |args| %w[block run].include?(args.first) }
+    assert_equal [["window", "rename", "-s", SESSION, WINDOW, "coderex-watch"]],
+                 log.reject { |args| %w[block session run].include?(args.first) }
     refute_includes log.flatten, "PRIVATE"
     stop_view
     File.truncate("#{@dir}/rex.log", 0)
     launch("15")
     assert_includes screen, "15秒"
+  end
+
+  def test_resumed_parent_without_a_rex_trust_rule
+    records(PARENT => [@no_rule]) # The daemon's old REX_BLOCK no longer exists.
+    launch
+    assert_equal 1, log.count { |args| args.first == "run" }
+    refute_includes log.flatten, @no_rule[:command].first
+    assert_equal [THREAD, VIEW], log("calls").first.last.first(2)
+  end
+
+  def test_no_rule_requires_the_exact_parent_and_foreground_codex
+    [
+      { trusted: false }, { trusted: nil }, { untrusted_reason: "other" }, { untrusted_reason: nil },
+      { chosen: false }, { program: "other" }, { owner: { pid: 123 } },
+      { owner: { name: "sh", pid: 123 } }, { owner: { name: "codex", pid: 999 } },
+      { command: ["codex", "resume", THREAD] }, { command: ["/bin/other", "resume", THREAD] },
+      { command: ["/bin/codex", "resume", STALE.delete_prefix("block:")] },
+      { command: @no_rule[:command] + ["extra"] }
+    ].each do |change|
+      records(PARENT => [@no_rule.merge(change)])
+      reject_launch
+    end
+    records(PARENT => [@no_rule, @record])
+    reject_launch
+    records(PARENT => [@no_rule], STALE => [@record])
+    reject_launch
+    records(PARENT => [@no_rule])
+    [nil, { pid: 123 }, { name: "sh", pid: 123 }, { name: "codex", pid: 999 }].each do |foreground|
+      @env["PROCESS"] = JSON.generate(child: @no_rule[:owner], foreground: foreground)
+      reject_launch
+    end
+    refute log.any? { |args| %w[session run window].include?(args.first) }
+  end
+
+  def test_no_fallback_if_session_lookup_fails
+    @env["SESSION"] = ""
+    reject_launch
+    assert_includes log, ["session", "inspect", PARENT, "--json"]
+    refute log.any? { |args| args.first == "run" }
   end
 
   def test_path_and_xdg_fallback_and_recovery
@@ -190,7 +235,7 @@ class WatchTest < Minitest::Test
   def test_failed_run_does_not_rename_or_retry
     File.write("#{@dir}/created", "PRIVATE")
     reject_launch
-    assert_equal ["run"], log.reject { |args| args.first == "block" }.map(&:first)
+    assert_equal ["run"], log.reject { |args| %w[block session].include?(args.first) }.map(&:first)
   end
 
   def job(name, state, live = true, **fields)
