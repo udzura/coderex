@@ -36,10 +36,12 @@ prompt = <<~PROMPT
   ruby #{title} candidate --first-turn #{task} '短い作業名' --defer #{tool.shellescape} #{hint}
   初期名の記録に成功し codex_title があれば、手動名を尊重して自分だけを set_thread_title（threadId なし）で更新してください。
   Rex の反映は監督が行います。命名できなくても作業と報告を続け、タブの再作成・追加指示・再開では命名を省いてください。
-  このターンの判断待ちまたは最終結果は次のコマンドの標準入力で一度だけ伝えてください。
+  登録の仮受理後は作業の節目に、同じシェルで milestone に実際の現況を1行だけ設定して記録してください。短い仕事は報告前の1回で十分です。
+  #{tool.shellescape} status --first-turn #{hint} "${milestone:?}"
+  判断待ちや完了時は最後の status の成否にかかわらず、次のコマンドの標準入力で一度だけ報告してください。
   #{tool.shellescape} report --first-turn #{hint} -
   pending は仮受理です。登録後は作業を進め、報告後は再送や確定待ちをせず応答を終えてください。
-  次のターン以降は --first-turn を付けず、通常の report を使ってください。
+  起動用 UUID は表示せず、次のターン以降は status と report の両方から --first-turn と UUID を外してください。
   下記の範囲を守り、再委譲しないでください。報告に秘密情報を含めないでください。
 
   #{brief}
